@@ -1426,6 +1426,75 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
         }
     }
 
+    private Map<String, Money> determineReceivableIncomeForeClosure(final Loan loan, final LocalDate tillDate) {
+        MonetaryCurrency currency = loan.getCurrency();
+        Money receivableInterest = Money.zero(currency);
+        Money receivableFee = Money.zero(currency);
+        Money receivablePenalty = Money.zero(currency);
+
+        final List<TransactionPortionsForForeclosure> transactionPortions = loanTransactionRepository
+                .findTransactionDataForForeclosureIncome(loan, tillDate);
+
+        for (TransactionPortionsForForeclosure transactionPortion : transactionPortions) {
+            LoanTransactionType transactionType = transactionPortion.getTransactionType();
+            BigDecimal interestPortion = transactionPortion.getInterestPortion();
+            BigDecimal feePortion = transactionPortion.getFeeChargesPortion();
+            BigDecimal penaltyPortion = transactionPortion.getPenaltyChargesPortion();
+
+            if (transactionType.isAccrual()) {
+                receivableInterest = receivableInterest.plus(Money.of(currency, interestPortion));
+                receivableFee = receivableFee.plus(Money.of(currency, feePortion));
+                receivablePenalty = receivablePenalty.plus(Money.of(currency, penaltyPortion));
+            } else if (transactionType.isRepayment() || transactionType.isChargePayment() || transactionType.isAccrualAdjustment()
+                    || transactionType.isRepaymentFromExcessAmount()) {
+                // Sweeps of the parked excess settle interest/fees/penalties exactly like repayments do.
+                receivableInterest = receivableInterest.minus(Money.of(currency, interestPortion));
+                receivableFee = receivableFee.minus(Money.of(currency, feePortion));
+                receivablePenalty = receivablePenalty.minus(Money.of(currency, penaltyPortion));
+            }
+
+            if (receivableInterest.isLessThanZero()) {
+                receivableInterest = receivableInterest.zero();
+            }
+            if (receivableFee.isLessThanZero()) {
+                receivableFee = receivableFee.zero();
+            }
+            if (receivablePenalty.isLessThanZero()) {
+                receivablePenalty = receivablePenalty.zero();
+            }
+        }
+
+        return Map.of(Loan.INTEREST, receivableInterest, Loan.FEE, receivableFee, Loan.PENALTIES, receivablePenalty);
+    }
+
+    private void createAccrualTransactionAndUpdateChargesPaidBy(Loan loan, LocalDate foreClosureDate,
+            List<LoanTransaction> newAccrualTransactions, MonetaryCurrency currency, Money interestPortion, Money feePortion,
+            Money penaltyPortion, Money total, boolean includeForeclosureCharges) {
+        ExternalId accrualExternalId = externalIdFactory.create();
+        LoanTransaction accrualTransaction = LoanTransaction.accrueTransaction(loan, loan.getOffice(), foreClosureDate, total.getAmount(),
+                interestPortion.getAmount(), feePortion.getAmount(), penaltyPortion.getAmount(), accrualExternalId);
+        LocalDate fromDate = loan.getDisbursementDate();
+        if (loan.getAccruedTill() != null) {
+            fromDate = loan.getAccruedTill();
+        }
+        newAccrualTransactions.add(accrualTransaction);
+        Set<LoanChargePaidBy> accrualCharges = accrualTransaction.getLoanChargesPaid();
+        boolean fromDisbursement = DateUtils.isEqual(fromDate, loan.getDisbursementDate());
+        for (LoanCharge loanCharge : loan.getActiveCharges()) {
+            Money outstanding = loanCharge.getAmountOutstanding(currency);
+            if (loanCharge.isDueAtForeclosure()) {
+                if (includeForeclosureCharges) {
+                    attachChargeToAccrual(accrualTransaction, loanCharge, accrualCharges, loanCharge.getAmount(currency));
+                }
+                continue;
+            }
+            boolean isDue = loanCharge.isDueInPeriod(fromDate, foreClosureDate, fromDisbursement);
+            if (loanCharge.isActive() && !loanCharge.isPaid() && (isDue || loanCharge.isInstalmentFee())) {
+                attachChargeToAccrual(accrualTransaction, loanCharge, accrualCharges, outstanding);
+            }
+        }
+    }
+
     private void ensureAccrualTransactionMappings(final Loan loan, final boolean chargeOnDueDate) {
         final List<LoanChargePaidBy> entriesToProcess = loanChargePaidByRepository.findChargePaidByMappingsWithoutInstallmentNumber(loan);
 
