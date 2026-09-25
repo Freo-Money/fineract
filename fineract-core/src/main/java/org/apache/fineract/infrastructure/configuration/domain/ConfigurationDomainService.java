@@ -170,6 +170,14 @@ public interface ConfigurationDomainService {
      */
     boolean isForeclosureExpectedAmountValidationEnabled();
 
+    /**
+     * Lookback in days for the "Add Periodic Accrual Transactions For Closed Loans" job: a closed / overpaid loan is
+     * visited when one of its installments fell due within the last (days) days; every installment of a visited loan
+     * that is due on or before the run date and not fully accrued is then accrued, dated on its due date, older ones
+     * included. Null when disabled, which also switches off closed-loan accrual for the single-loan endpoint.
+     */
+    Long retrieveAccrueClosedLoansDueDateLookbackDays();
+
     String getAssetOwnerTransferOustandingInterestStrategy();
 
     Integer getArrearsBasedOnValue();
