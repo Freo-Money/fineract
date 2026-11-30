@@ -246,6 +246,12 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
         } else {
             newRepaymentTransaction = LoanTransaction.repaymentType(repaymentTransactionType, loan.getOffice(), repaymentAmount,
                     paymentDetail, transactionDate, txnExternalId, chargeRefundChargeType);
+            if (LoanTransactionType.REPAYMENT.equals(repaymentTransactionType)) {
+                // installment due window: N frozen here, at posting; replays use the stored value, never the config
+                newRepaymentTransaction.setDueWindowDays(InstallmentDueWindow.daysToStamp(loan,
+                        loanTransactionProcessingService.getTransactionProcessor(loan.getTransactionProcessingStrategyCode()),
+                        configurationDomainService.retrieveInstallmentDueWindowDays()));
+            }
         }
 
         LocalDate recalculateFrom = null;

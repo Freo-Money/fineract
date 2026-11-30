@@ -30,6 +30,7 @@ import org.apache.fineract.infrastructure.cache.domain.PlatformCache;
 import org.apache.fineract.infrastructure.cache.domain.PlatformCacheRepository;
 import org.apache.fineract.infrastructure.configuration.api.GlobalConfigurationConstants;
 import org.apache.fineract.infrastructure.configuration.data.GlobalConfigurationPropertyData;
+import org.apache.fineract.infrastructure.configuration.exception.GlobalConfigurationPropertyNotFoundException;
 import org.apache.fineract.useradministration.domain.Permission;
 import org.apache.fineract.useradministration.domain.PermissionRepository;
 import org.apache.fineract.useradministration.exception.PermissionNotFoundException;
@@ -620,6 +621,22 @@ public class ConfigurationDomainServiceJpa implements ConfigurationDomainService
             return property.getValue();
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    @Override
+    public long retrieveInstallmentDueWindowDays() {
+        try {
+            final GlobalConfigurationPropertyData property = getGlobalConfigurationPropertyData(
+                    GlobalConfigurationConstants.INSTALLMENT_DUE_WINDOW_DAYS);
+            if (!property.isEnabled() || property.getValue() == null || property.getValue() < 0) {
+                return 0L;
+            }
+            return property.getValue();
+        } catch (GlobalConfigurationPropertyNotFoundException e) {
+            log.warn("Configuration '{}' not found; installment due window disabled",
+                    GlobalConfigurationConstants.INSTALLMENT_DUE_WINDOW_DAYS);
+            return 0L;
         }
     }
 }

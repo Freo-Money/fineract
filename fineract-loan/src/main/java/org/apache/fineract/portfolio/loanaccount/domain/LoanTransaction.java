@@ -151,6 +151,14 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
     @JoinColumn(name = "classification_cv_id")
     private CodeValue classification;
 
+    /**
+     * Installment due window days N (see {@link InstallmentDueWindow}), frozen when the repayment is posted while the
+     * setting is enabled. Null for transactions without a window, including all posted before the feature.
+     */
+    @Setter
+    @Column(name = "due_window_days")
+    private Integer dueWindowDays;
+
     @Column(name = "transaction_meta_data", columnDefinition = "TEXT")
     private String transactionMetaData;
 
@@ -348,6 +356,8 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
             newTransaction.setLoanReAgeParameter(loanTransaction.getLoanReAgeParameter().getCopy(newTransaction));
         }
         newTransaction.setClassification(loanTransaction.getClassification());
+        newTransaction.updateTransactionMetaData(loanTransaction.getTransactionMetaData());
+        newTransaction.setDueWindowDays(loanTransaction.getDueWindowDays());
         return newTransaction;
     }
 

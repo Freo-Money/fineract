@@ -25,6 +25,7 @@ import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ExternalIdFactory;
 import org.apache.fineract.organisation.monetary.domain.MonetaryCurrency;
 import org.apache.fineract.organisation.monetary.domain.Money;
+import org.apache.fineract.portfolio.loanaccount.domain.InstallmentDueWindow;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanCharge;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepaymentScheduleInstallment;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransaction;
@@ -67,6 +68,15 @@ public class OverdueDuePrincipalInterestOverdueDueFeesPenaltiesOrderLoanRepaymen
     }
 
     /**
+     * Supports the global installment-due-window-days: installments inside a repayment's frozen window join the
+     * overdue/due passes, in date order.
+     */
+    @Override
+    public boolean isInstallmentDueWindowApplicable() {
+        return true;
+    }
+
+    /**
      * For early/'in advance' repayments, uses the same logic as on-time payments.
      */
     @SuppressWarnings("unused")
@@ -75,6 +85,11 @@ public class OverdueDuePrincipalInterestOverdueDueFeesPenaltiesOrderLoanRepaymen
             final List<LoanRepaymentScheduleInstallment> installments, final LoanTransaction loanTransaction, final Money paymentInAdvance,
             List<LoanTransactionToRepaymentScheduleMapping> transactionMappings, Set<LoanCharge> charges) {
 
+        if (InstallmentDueWindow.isInDueWindow(currentInstallment, loanTransaction)) {
+            // Inside the due window: treat as due, so every overdue/in-window installment goes through the passes
+            return handleTransactionThatIsALateRepaymentOfInstallment(currentInstallment, installments, loanTransaction, paymentInAdvance,
+                    transactionMappings, charges);
+        }
         return handleTransactionThatIsOnTimePaymentOfInstallment(currentInstallment, loanTransaction, paymentInAdvance, transactionMappings,
                 charges);
     }
@@ -144,8 +159,10 @@ public class OverdueDuePrincipalInterestOverdueDueFeesPenaltiesOrderLoanRepaymen
             // First pass: Pay Principal+Interest for each overdue/due installment
             for (final LoanRepaymentScheduleInstallment installment : installments) {
                 if ((installment.isPrincipalNotCompleted(currency) || installment.isInterestDue(currency))
-                        && (installment.isOverdueOn(loanTransaction.getTransactionDate()) || installment.getInstallmentNumber()
-                                .equals(currentInstallmentBasedOnTransactionDate.getInstallmentNumber()))
+                        && (installment.isOverdueOn(loanTransaction.getTransactionDate())
+                                || installment.getInstallmentNumber()
+                                        .equals(currentInstallmentBasedOnTransactionDate.getInstallmentNumber())
+                                || InstallmentDueWindow.isInDueWindow(installment, loanTransaction))
                         && transactionAmountRemaining.isGreaterThanZero()) {
 
                     Money principalPortion = Money.zero(currency);
@@ -177,8 +194,10 @@ public class OverdueDuePrincipalInterestOverdueDueFeesPenaltiesOrderLoanRepaymen
             for (final LoanRepaymentScheduleInstallment installment : installments) {
                 if ((installment.getPenaltyChargesOutstanding(currency).isGreaterThanZero()
                         || installment.getFeeChargesOutstanding(currency).isGreaterThanZero())
-                        && (installment.isOverdueOn(loanTransaction.getTransactionDate()) || installment.getInstallmentNumber()
-                                .equals(currentInstallmentBasedOnTransactionDate.getInstallmentNumber()))
+                        && (installment.isOverdueOn(loanTransaction.getTransactionDate())
+                                || installment.getInstallmentNumber()
+                                        .equals(currentInstallmentBasedOnTransactionDate.getInstallmentNumber())
+                                || InstallmentDueWindow.isInDueWindow(installment, loanTransaction))
                         && transactionAmountRemaining.isGreaterThanZero()) {
 
                     Money principalPortion = Money.zero(currency);

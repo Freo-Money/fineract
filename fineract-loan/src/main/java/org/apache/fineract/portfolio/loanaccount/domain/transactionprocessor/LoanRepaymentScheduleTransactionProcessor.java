@@ -37,6 +37,14 @@ public interface LoanRepaymentScheduleTransactionProcessor {
     boolean accept(String s);
 
     /**
+     * Whether this strategy supports the global 'installment-due-window-days' (see
+     * {@link org.apache.fineract.portfolio.loanaccount.domain.InstallmentDueWindow}). Off by default.
+     */
+    default boolean isInstallmentDueWindowApplicable() {
+        return false;
+    }
+
+    /**
      * Provides support for processing the latest transaction (which should be the latest transaction) against the loan
      * schedule.
      *
