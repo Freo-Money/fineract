@@ -136,6 +136,8 @@ public class LoanTransactionData implements Serializable {
     private LoanChargesDueDTO loanOverdueChargeData;
     private Map<Long, BigDecimal> foreclosureChargePercentageMap;
     private TransactionMetaData transactionMetaData;
+    // installment due window days N frozen on the repayment at posting; null when no window applied
+    private Integer dueWindowDays;
 
     public static LoanTransactionData importInstance(BigDecimal repaymentAmount, LocalDate lastRepaymentDate, Long repaymentTypeId,
             Integer rowIndex, String locale, String dateFormat) {

@@ -2042,7 +2042,8 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService, Loa
                     + " totran.id as toTransferId, totran.is_reversed as toTransferReversed, "
                     + " totran.transaction_date as toTransferDate, totran.amount as toTransferAmount, "
                     + " clcv.id as classificationCodeId, clcv.code_value as classificationCodeValue, "
-                    + " tr.transaction_meta_data as transactionMetaData, " + " totran.description as toTransferDescription, "
+                    + " tr.transaction_meta_data as transactionMetaData, tr.due_window_days as dueWindowDays, "
+                    + " totran.description as toTransferDescription, "
                     + " case when cb.is_self_service_user = false then tr.created_on_utc end as createdOnDate, "
                     + " case when cb.is_self_service_user = false then cb.username end as createdByUsername, "
                     + " tr.created_by as createdById, " + " cb.firstname as createdByFirstname, " + " cb.lastname as createdByLastname, "
@@ -2142,6 +2143,7 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService, Loa
 
             // Deserialize transactionMetaData from JSON string
             TransactionMetaData transactionMetaData = TransactionMetaData.deserialize(rs.getString("transactionMetaData"));
+            final Integer dueWindowDays = JdbcSupport.getInteger(rs, "dueWindowDays");
             final Long createdById = JdbcSupport.getLong(rs, "createdById");
             final String createdByUsername = rs.getString("createdByUsername");
             final String createdByFirstname = rs.getString("createdByFirstname");
@@ -2162,9 +2164,9 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService, Loa
                     .transfer(transfer).outstandingLoanBalance(outstandingLoanBalance).submittedOnDate(submittedOnDate)
                     .manuallyReversed(manuallyReversed).reversalExternalId(reversalExternalId).reversedOnDate(reversedOnDate).loanId(loanId)
                     .externalLoanId(externalLoanId).classification(classificationData).transactionMetaData(transactionMetaData)
-                    .createdById(createdById).createdByUsername(createdByUsername).createdByFirstname(createdByFirstname)
-                    .createdByLastname(createdByLastname).createdOnDate(createdOnDate).updatedById(lastModifiedById)
-                    .updatedByUsername(lastModifiedByUsername).updatedByFirstname(lastModifiedByFirstname)
+                    .dueWindowDays(dueWindowDays).createdById(createdById).createdByUsername(createdByUsername)
+                    .createdByFirstname(createdByFirstname).createdByLastname(createdByLastname).createdOnDate(createdOnDate)
+                    .updatedById(lastModifiedById).updatedByUsername(lastModifiedByUsername).updatedByFirstname(lastModifiedByFirstname)
                     .updatedByLastname(lastModifiedByLastname).updatedOnDate(updatedOnDate).build();
         }
     }
