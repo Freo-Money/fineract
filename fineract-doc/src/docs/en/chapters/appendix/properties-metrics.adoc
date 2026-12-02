@@ -27,6 +27,11 @@ For further understanding of the configurations properties related to metrics, r
 |false
 |Whether to publish percentile histograms for HTTP server requests.
 
+|management.metrics.distribution.slo.http.server.requests
+|FINERACT_MANAGEMENT_METRICS_DISTRIBUTION_SLO_HTTP_SERVER_REQUESTS
+|50ms,100ms,250ms,500ms,1s,2s,5s,10s
+|Comma-separated latency bucket boundaries for HTTP server requests. Each boundary is published as a cumulative histogram bucket (`http_server_requests_seconds_bucket{le=...}` in Prometheus), so P95/P99 can be computed with `histogram_quantile` and aggregated across instances. Set to empty to disable. Note: while any buckets are configured, the Prometheus registry does not export client-side percentiles (`management.metrics.distribution.percentiles.*`), so do not combine the two.
+
 |management.otlp.metrics.export.url
 |FINERACT_MANAGEMENT_OLTP_METRICS_EXPORT_URL
 |http://tempo:4318/v1/traces
