@@ -36,9 +36,11 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -50,6 +52,7 @@ import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.accounting.common.AccountingRuleType;
+import org.apache.fineract.infrastructure.configuration.api.GlobalConfigurationConstants;
 import org.apache.fineract.infrastructure.configuration.domain.ConfigurationDomainService;
 import org.apache.fineract.infrastructure.core.config.TaskExecutorConstant;
 import org.apache.fineract.infrastructure.core.domain.ActionContext;
@@ -72,7 +75,6 @@ import org.apache.fineract.portfolio.loanaccount.data.AccrualChargeData;
 import org.apache.fineract.portfolio.loanaccount.data.AccrualPeriodData;
 import org.apache.fineract.portfolio.loanaccount.data.AccrualPeriodsData;
 import org.apache.fineract.portfolio.loanaccount.data.CumulativeIncomeFromIncomePosting;
-import org.apache.fineract.portfolio.loanaccount.data.TransactionPortionsForForeclosure;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanCharge;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanChargePaidBy;
@@ -82,6 +84,7 @@ import org.apache.fineract.portfolio.loanaccount.domain.LoanInterestRecalcualtio
 import org.apache.fineract.portfolio.loanaccount.domain.LoanInterestRecalculationDetails;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepaymentScheduleInstallment;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanRepositoryWrapper;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanStatus;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransaction;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionComparator;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionRepository;
@@ -108,8 +111,16 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
 
     private static final Set<LoanTransactionType> ACCRUAL_TYPES = Set.of(ACCRUAL, ACCRUAL_ADJUSTMENT, ACCRUAL_SUSPENSE,
             ACCRUAL_SUSPENSE_REVERSE, ACCRUAL_WRITEOFF);
+    /**
+     * Accrual types reversed by the after-maturity clean-up. ACCRUAL_SUSPENSE mirrors an ACCRUAL one-to-one and follows
+     * it; ACCRUAL_SUSPENSE_REVERSE and ACCRUAL_WRITEOFF are dated by the payment / waiver that caused them and may
+     * legitimately be after the last due date.
+     */
+    private static final Set<LoanTransactionType> RECEIVABLE_ACCRUAL_TYPES = Set.of(ACCRUAL, ACCRUAL_ADJUSTMENT, ACCRUAL_SUSPENSE);
 
     private static final String ACCRUAL_ON_CHARGE_SUBMITTED_ON_DATE = "submitted-date";
+    private static final String CLOSED_LOAN_ACCRUAL_NEEDS_DUE_DATE_CHARGE_ACCRUAL = "accrual on closed loans requires global configuration "
+            + GlobalConfigurationConstants.CHARGE_ACCRUAL_DATE + " to be due-date, it is " + ACCRUAL_ON_CHARGE_SUBMITTED_ON_DATE;
     private final ExternalIdFactory externalIdFactory;
     private final BusinessEventNotifierService businessEventNotifierService;
     private final ConfigurationDomainService configurationDomainService;
@@ -163,9 +174,133 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
 
     @Override
     @Transactional
-    public void addPeriodicAccrualsForLoanId(@NonNull final Long loanId, @NonNull final LocalDate tillDate) {
-        Loan loan = loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
-        addPeriodicAccruals(tillDate, loan);
+    public Map<String, Object> addPeriodicAccrualsForLoanId(@NonNull final Long loanId, @NonNull final LocalDate tillDate) {
+        final Loan loan = loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
+        final LocalDate accruedTillBefore = loan.getAccruedTill();
+        final boolean closedByRepayment = isClosedByRepayment(loan);
+        String skippedReason = accrualNotApplicableReason(loan);
+        if (skippedReason == null) {
+            if (!closedByRepayment) {
+                addPeriodicAccruals(tillDate, loan);
+            } else if (configurationDomainService.retrieveAccrueClosedLoansDueDateLookbackDays() == null) {
+                skippedReason = "accrual on closed loans is disabled (global configuration "
+                        + GlobalConfigurationConstants.ACCRUE_CLOSED_LOANS_DUE_DATE_LOOKBACK_DAYS + ")";
+            } else {
+                final long[] transactionsBefore = transactionCounts(loan);
+                skippedReason = addAccrualsForClosedLoan(tillDate, loan, isChargeOnDueDate());
+                if (skippedReason == null && Arrays.equals(transactionCounts(loan), transactionsBefore)) {
+                    skippedReason = "no installment that is not fully accrued is due on or before the given date";
+                }
+            }
+        }
+        final Map<String, Object> changes = new LinkedHashMap<>();
+        if (skippedReason != null) {
+            changes.put("skippedReason", skippedReason);
+        }
+        changes.put("loanStatus", loan.getStatus().name());
+        changes.put("closedLoan", closedByRepayment);
+        changes.put("accruedTillBefore", accruedTillBefore);
+        changes.put("accruedTillAfter", loan.getAccruedTill());
+        return changes;
+    }
+
+    /**
+     * method adds accrual for batch job "Add Periodic Accrual Transactions For Closed Loans"
+     */
+    @Override
+    public void addPeriodicAccrualsForClosedLoans(@NonNull final LocalDate tillDate) throws JobExecutionException {
+        final Long lookbackDays = configurationDomainService.retrieveAccrueClosedLoansDueDateLookbackDays();
+        if (lookbackDays == null) {
+            log.warn("Skipping accruals for closed loans: configuration {} is disabled or has no value",
+                    GlobalConfigurationConstants.ACCRUE_CLOSED_LOANS_DUE_DATE_LOOKBACK_DAYS);
+            return;
+        }
+        final boolean chargeOnDueDate = isChargeOnDueDate();
+        if (!chargeOnDueDate) {
+            log.warn("Skipping accruals for closed loans: {}", CLOSED_LOAN_ACCRUAL_NEEDS_DUE_DATE_CHARGE_ACCRUAL);
+            return;
+        }
+        // installments that fell due inside this window are accrued: the due date itself plus the days for missed runs
+        final LocalDate dueFrom = tillDate.minusDays(Math.max(0L, lookbackDays));
+        final List<Long> loanIds = loanRepositoryWrapper.findClosedLoanIdsForPeriodicAccrual(AccountingRuleType.ACCRUAL_PERIODIC, tillDate,
+                dueFrom);
+        final List<Throwable> errors = new ArrayList<>();
+        for (Long loanId : loanIds) {
+            executeInIsolatedTransaction(() -> {
+                Loan loanInTx = loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
+                final String skippedReason = addAccrualsForClosedLoan(tillDate, loanInTx, chargeOnDueDate);
+                if (skippedReason != null) {
+                    log.debug("Skipping accruals for closed loan {}: {}", loanId, skippedReason);
+                }
+            }, e -> log.error("Failed to add accrual for closed loan {}", loanId, e), errors);
+        }
+        if (!errors.isEmpty()) {
+            throw new JobExecutionException(errors);
+        }
+    }
+
+    /**
+     * method adds accrual for a loan closed / overpaid by repayment: what is left of an installment is accrued in full
+     * once its due date has arrived, dated on that due date, as "Add Accrual Transactions" does for active loans.
+     * Requires the charge accrual date configuration to be due-date: with submitted-date
+     * {@link #getInstallmentsToAccrue} returns the installments not yet due as well, and on a closed loan each of them
+     * would be accrued in full at once, dated tillDate. Progressive schedule loans are not handled, as in
+     * {@link #processAccrualsOnLoanForeClosure}: their accrual is merged and dated tillDate, not on each due date.
+     *
+     * @return why the loan was not accrued, null when the accrual ran (which may still post nothing)
+     */
+    private String addAccrualsForClosedLoan(@NonNull final LocalDate tillDate, @NonNull final Loan loan, final boolean chargeOnDueDate) {
+        if (!isClosedByRepayment(loan)) {
+            return "loan is not closed or overpaid by repayment";
+        }
+        if (!chargeOnDueDate) {
+            return CLOSED_LOAN_ACCRUAL_NEEDS_DUE_DATE_CHARGE_ACCRUAL;
+        }
+        if (isProgressiveAccrual(loan)) {
+            return "accrual on closed loans is not supported for progressive schedule loans";
+        }
+        addAccruals(loan, tillDate, false, false, true, chargeOnDueDate);
+        return null;
+    }
+
+    /**
+     * @return {all transactions, live transactions} of the loan: a posted accrual raises both, a reversal
+     *         (after-maturity clean-up) lowers the second, so an unchanged pair means the accrual run changed nothing
+     */
+    private static long[] transactionCounts(@NonNull final Loan loan) {
+        final List<LoanTransaction> transactions = loan.getLoanTransactions();
+        return new long[] { transactions.size(), transactions.stream().filter(t -> !t.isReversed()).count() };
+    }
+
+    /**
+     * CLOSED_OBLIGATIONS_MET or OVERPAID by repayment; NPA and foreclosed loans are excluded
+     */
+    private static boolean isClosedByRepayment(@NonNull final Loan loan) {
+        final LoanStatus status = loan.getStatus();
+        return status != null && (status.isClosedObligationsMet() || status.isOverpaid()) && !loan.isNpa() && !loan.isForeclosure();
+    }
+
+    /**
+     * @return why the loan cannot be accrued on request, null when it can (active, or closed / overpaid by repayment)
+     */
+    private static String accrualNotApplicableReason(@NonNull final Loan loan) {
+        if (!loan.isPeriodicAccrualAccountingEnabledOnLoanProduct()) {
+            return "loan product does not use periodic accrual accounting";
+        }
+        if (loan.isChargedOff()) {
+            return "loan is charged off";
+        }
+        if (loan.isContractTermination()) {
+            return "loan contract is terminated";
+        }
+        final LoanStatus status = loan.getStatus();
+        if (status != null && (status.isClosedObligationsMet() || status.isOverpaid())) {
+            if (loan.isNpa()) {
+                return "loan is closed and marked as NPA";
+            }
+            return loan.isForeclosure() ? "loan was foreclosed" : null;
+        }
+        return loan.isOpen() ? null : "loan is not active";
     }
 
     /**
@@ -326,51 +461,45 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
     }
 
     /**
-     * method calculates accruals for loan on loan fore closure
+     * method calculates accruals for loan on loan fore closure. Runs on the schedule truncated to the foreclosure date:
+     * the installment accrued amounts are first rebuilt from the existing accrual transactions (the truncated last
+     * installment is a new object and accruals dated after a backdated foreclosure are reversed), then the periodic
+     * accrual up to the foreclosure date accrues, installment by installment, the remaining interest and every charge
+     * due till then (charges added the same day, foreclosure charges). Each accrual is dated inside its own period, so
+     * the reprocess after the payment keeps it.
      */
     @Override
-    public void processAccrualsOnLoanForeClosure(@NonNull Loan loan, @NonNull LocalDate foreClosureDate,
-            @NonNull List<LoanTransaction> newAccrualTransactions, @NonNull Map<Long, BigDecimal> mergedChargePercentages) {
-        // TODO implement progressive accrual case
-        if (loan.isPeriodicAccrualAccountingEnabledOnLoanProduct()
-                && (loan.getAccruedTill() == null || !DateUtils.isEqual(foreClosureDate, loan.getAccruedTill()))) {
-            MonetaryCurrency currency = loan.getCurrency();
-            reverseTransactionsAfter(loan, ACCRUAL_TYPES, foreClosureDate, false);
-
-            final Map<String, Money> incomeDetails = determineReceivableIncomeForeClosure(loan, foreClosureDate);
-
-            final Money totalInterestOutstanding = Money.of(currency, loan.getSummary().getTotalInterestOutstanding());
-            final Money interestPortion = totalInterestOutstanding.minus(incomeDetails.get(Loan.INTEREST));
-
-            final Money totalFeeChargesOutstanding = Money.of(currency, loan.getSummary().getTotalFeeChargesOutstanding());
-            Money feePortion = totalFeeChargesOutstanding.minus(incomeDetails.get(Loan.FEE));
-
-            final Money totalPenaltyChargesOutstanding = Money.of(currency, loan.getSummary().getTotalPenaltyChargesOutstanding());
-            final Money penaltyPortion = totalPenaltyChargesOutstanding.minus(incomeDetails.get(Loan.PENALTIES));
-
-            // Foreclosure fee is already reflected in totalFeeChargesOutstanding via the last-installment update done
-            // in
-            // fetchLoanForeclosureDetail(updateCharges=true), so it must not be added to feePortion again.
-            final boolean includeForeclosureCharges = loan.getActiveCharges().stream().anyMatch(LoanCharge::isDueAtForeclosure);
-
-            final Money total = interestPortion.plus(feePortion).plus(penaltyPortion);
-            if (total.isGreaterThanZero()) {
-                createAccrualTransactionAndUpdateChargesPaidBy(loan, foreClosureDate, newAccrualTransactions, currency, interestPortion,
-                        feePortion, penaltyPortion, total, includeForeclosureCharges);
-            }
+    @Transactional
+    public void processAccrualsOnLoanForeClosure(@NonNull final Loan loan, @NonNull final LocalDate foreClosureDate) {
+        if (!loan.isPeriodicAccrualAccountingEnabledOnLoanProduct() || loan.isChargedOff() || loan.isContractTermination()) {
+            return;
         }
+        // TODO implement progressive accrual case
+        if (isProgressiveAccrual(loan)) {
+            return;
+        }
+        final LoanInterestRecalculationDetails recalculationDetails = loan.getLoanInterestRecalculationDetails();
+        if (recalculationDetails != null && recalculationDetails.isCompoundingToBePostedAsTransaction()) {
+            return;
+        }
+        // accrued till the foreclosure date from here on: also keeps the reprocess from treating the accrual dated on
+        // the previous accruedTill as a mid-period one to re-create
+        loan.setAccruedTill(foreClosureDate);
+        reprocessExistingAccruals(loan, true);
+        addAccruals(loan, foreClosureDate, true, false, true, isChargeOnDueDate());
+        loanRepositoryWrapper.save(loan);
     }
 
     // PeriodicAccruals
 
     private void addAccruals(@NonNull final Loan loan, @NonNull LocalDate tillDate, final boolean periodic, final boolean isFinal,
             final boolean addJournal, final boolean chargeOnDueDate) {
-        // For non-final accruals: only process if loan is open
+        // For non-final accruals: only process if loan is open or closed by repayment (see addAccrualsForClosedLoan)
         // For final accruals: skip if loan is already closed/overpaid (prevents duplicate accruals after repayment
         // closure)
         // Exception: processIncomeAndAccrualTransactionOnLoanClosure handles non-NPA closed loans separately
-        if ((!isFinal && !loan.isOpen()) || loan.isChargedOff() || !loan.isPeriodicAccrualAccountingEnabledOnLoanProduct()
-                || loan.isContractTermination()) {
+        if ((!isFinal && !loan.isOpen() && !isClosedByRepayment(loan)) || loan.isChargedOff()
+                || !loan.isPeriodicAccrualAccountingEnabledOnLoanProduct() || loan.isContractTermination()) {
             return;
         }
         // Additional check for final accruals: skip if loan is closed/overpaid (to prevent duplicates after repayment)
@@ -386,7 +515,7 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
         }
 
         final LocalDate lastDueDate = loan.getLastLoanRepaymentScheduleInstallment().getDueDate();
-        reverseTransactionsAfter(loan, ACCRUAL_TYPES, lastDueDate, addJournal);
+        reverseTransactionsAfter(loan, RECEIVABLE_ACCRUAL_TYPES, lastDueDate, addJournal);
         ensureAccrualTransactionMappings(loan, chargeOnDueDate);
         if (DateUtils.isAfter(tillDate, lastDueDate)) {
             tillDate = lastDueDate;
@@ -401,9 +530,9 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
                 : tillDate;
         if (progressiveAccrual && accruedTill != null && !DateUtils.isAfter(tillDate, accruedTill)) {
             if (isFinal) {
-                reverseTransactionsAfter(loan, ACCRUAL_TYPES, accrualDate, addJournal);
-            } else if (loanTransactionRepository.existsNonReversedByLoanAndTypesAndOnOrAfterDate(loan, ACCRUAL_TYPES, accrualDate)
-                    && hasNoActiveChargeOnDate(loan, accrualDate)) {
+                reverseTransactionsAfter(loan, RECEIVABLE_ACCRUAL_TYPES, accrualDate, addJournal);
+            } else if (loanTransactionRepository.existsNonReversedByLoanAndTypesAndOnOrAfterDate(loan, RECEIVABLE_ACCRUAL_TYPES,
+                    accrualDate) && hasNoActiveChargeOnDate(loan, accrualDate)) {
                 return;
             }
         }
@@ -624,9 +753,11 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
         final MonetaryCurrency currency = accrualPeriods.getCurrency();
         final Integer firstInstallmentNumber = accrualPeriods.getFirstInstallmentNumber();
         final boolean installmentFee = loanCharge.isInstalmentFee();
+        final LocalDate chargeDate = loanCharge.getDueDate() != null ? loanCharge.getDueDate()
+                : loanCharge.isDueAtForeclosure() ? tillDate : loanCharge.getSubmittedOnDate();
         final LoanRepaymentScheduleInstallment dueInstallment = (installmentFee || chargeOnDueDate) ? installment
                 : loanCharge.getLoan().getRepaymentScheduleInstallment(
-                        i -> isInPeriod(loanCharge.getDueDate(), i, i.getInstallmentNumber().equals(firstInstallmentNumber)));
+                        i -> isInPeriod(chargeDate, i, i.getInstallmentNumber().equals(firstInstallmentNumber)));
         final AccrualPeriodData duePeriod = accrualPeriods.getPeriodByInstallmentNumber(dueInstallment.getInstallmentNumber());
         final boolean isFullPeriod = isFullPeriod(tillDate, dueInstallment);
 
@@ -690,7 +821,17 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
         final LocalDate fromDate = installment.getFromDate();
         final LocalDate dueDate = installment.getDueDate();
         final LocalDate toDate = DateUtils.isBefore(dueDate, tillDate) ? dueDate : tillDate;
-        chargeOnDueDate = chargeOnDueDate || loanCharge.getDueLocalDate().isBefore(loanCharge.getSubmittedOnDate());
+        final LocalDate chargeDueDate = loanCharge.getDueLocalDate();
+        if (chargeDueDate == null) {
+            if (loanCharge.isDueAtForeclosure()) {
+                // a foreclosure charge has no due date and is submitted on the business date, which is after the
+                // foreclosure date when the foreclosure is backdated: it falls due in the period that ends on tillDate
+                return isInPeriod(tillDate, fromDate, toDate, isFirstPeriod);
+            }
+            log.debug("Loan charge {} has no due date, accruing it by its submitted date", loanCharge.getId());
+            return isInPeriod(loanCharge.getSubmittedOnDate(), fromDate, toDate, isFirstPeriod);
+        }
+        chargeOnDueDate = chargeOnDueDate || chargeDueDate.isBefore(loanCharge.getSubmittedOnDate());
         return chargeOnDueDate ? loanCharge.isDueInPeriod(fromDate, toDate, isFirstPeriod)
                 : isInPeriod(loanCharge.getSubmittedOnDate(), fromDate, toDate, isFirstPeriod);
     }
@@ -889,6 +1030,9 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
                         accrualBalances
                                 .setInterestPortion(MathUtil.subtract(accrualBalances.getInterestPortion(), lt.getInterestPortion()));
                     }
+                    case ACCRUAL_SUSPENSE, ACCRUAL_SUSPENSE_REVERSE -> {
+                        // income <-> NPA suspense reclassification: no effect on the accrued receivable
+                    }
                     default -> throw new IllegalStateException("Unexpected value: " + lt.getTypeOf());
                 }
             });
@@ -930,7 +1074,7 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
             }
         }
         // reverse accruals after last installment
-        reverseTransactionsAfter(loan, ACCRUAL_TYPES, lastDueDate, addEvent);
+        reverseTransactionsAfter(loan, RECEIVABLE_ACCRUAL_TYPES, lastDueDate, addEvent);
     }
 
     private void reprocessNonPeriodicAccruals(Loan loan, final List<LoanTransaction> accrualTransactions, final boolean addEvent) {
@@ -1004,9 +1148,20 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
         Money fee = zero;
         Money penalty = zero;
         for (LoanTransaction accrualTransaction : accrualTransactions) {
+            // suspense reclassifications and waiver write-offs do not change the accrued amount; adjustments reduce it
+            final int sign = accrualSign(accrualTransaction.getTypeOf());
+            if (sign == 0) {
+                continue;
+            }
             LocalDate transactionDateForRange = getDateForRangeCalculation(accrualTransaction, isBasedOnSubmittedOnDate);
             boolean isInPeriod = isInPeriod(transactionDateForRange, installment, installments);
             if (isInPeriod) {
+                if (sign < 0) {
+                    interest = interest.minus(accrualTransaction.getInterestPortion(currency));
+                    fee = fee.minus(accrualTransaction.getFeeChargesPortion(currency));
+                    penalty = penalty.minus(accrualTransaction.getPenaltyChargesPortion(currency));
+                    continue;
+                }
                 interest = MathUtil.plus(interest, accrualTransaction.getInterestPortion(currency));
                 fee = MathUtil.plus(fee, accrualTransaction.getFeeChargesPortion(currency));
                 penalty = MathUtil.plus(penalty, accrualTransaction.getPenaltyChargesPortion(currency));
@@ -1021,10 +1176,29 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
                                 accrualTransaction);
                         businessEventNotifierService.notifyPostBusinessEvent(businessEvent);
                     }
+                    reverseAccrualSuspenseOf(accrualTransaction, accrualTransactions, currency, addEvent);
                 }
             }
         }
-        installment.updateAccrualPortion(interest, fee, penalty);
+        installment.updateAccrualPortion(MathUtil.negativeToZero(interest), MathUtil.negativeToZero(fee), MathUtil.negativeToZero(penalty));
+    }
+
+    /**
+     * The ACCRUAL of an NPA loan is mirrored by an ACCRUAL_SUSPENSE with the same date and portions, which is reversed
+     * together with its accrual.
+     */
+    private void reverseAccrualSuspenseOf(final LoanTransaction accrual, final List<LoanTransaction> accrualTransactions,
+            final MonetaryCurrency currency, final boolean addEvent) {
+        if (accrual.getTypeOf() != ACCRUAL) {
+            return;
+        }
+        accrualTransactions.stream()
+                .filter(transaction -> transaction.getTypeOf() == ACCRUAL_SUSPENSE && !transaction.isReversed()
+                        && DateUtils.isEqual(transaction.getTransactionDate(), accrual.getTransactionDate())
+                        && transaction.getInterestPortion(currency).isEqualTo(accrual.getInterestPortion(currency))
+                        && transaction.getFeeChargesPortion(currency).isEqualTo(accrual.getFeeChargesPortion(currency))
+                        && transaction.getPenaltyChargesPortion(currency).isEqualTo(accrual.getPenaltyChargesPortion(currency)))
+                .findFirst().ifPresent(suspense -> reverseAccrual(suspense, addEvent));
     }
 
     private boolean hasIncomeAmountChangedForInstallment(Loan loan, LoanRepaymentScheduleInstallment installment, Money interest, Money fee,
@@ -1035,6 +1209,21 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
                 || installment.getPenaltyChargesCharged(loan.getCurrency()).isLessThan(penalty)
                 || (loan.isInterestBearing() && DateUtils.isEqual(loan.getAccruedTill(), loanTransaction.getTransactionDate())
                         && !DateUtils.isEqual(loan.getAccruedTill(), installment.getDueDate()));
+    }
+
+    /**
+     * Sign with which an accrual-family transaction contributes to an installment's accrued amount, as in
+     * LoanTransactionRepository#findTotalInterestAccruedAmount: ACCRUAL adds, ACCRUAL_ADJUSTMENT reduces.
+     * ACCRUAL_SUSPENSE and ACCRUAL_SUSPENSE_REVERSE are income / NPA-suspense reclassifications; ACCRUAL_WRITEOFF
+     * follows a waiver, which the accrual calculation nets on its own, and is dated by the waiver rather than by the
+     * installment it relates to.
+     */
+    private static int accrualSign(final LoanTransactionType type) {
+        return switch (type) {
+            case ACCRUAL -> 1;
+            case ACCRUAL_ADJUSTMENT -> -1;
+            default -> 0;
+        };
     }
 
     private LocalDate getDateForRangeCalculation(LoanTransaction loanTransaction, boolean isChargeAccrualBasedOnSubmittedOnDate) {
@@ -1235,73 +1424,6 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
         }
     }
 
-    private Map<String, Money> determineReceivableIncomeForeClosure(final Loan loan, final LocalDate tillDate) {
-        MonetaryCurrency currency = loan.getCurrency();
-        Money receivableInterest = Money.zero(currency);
-        Money receivableFee = Money.zero(currency);
-        Money receivablePenalty = Money.zero(currency);
-
-        final List<TransactionPortionsForForeclosure> transactionPortions = loanTransactionRepository
-                .findTransactionDataForForeclosureIncome(loan, tillDate);
-
-        for (TransactionPortionsForForeclosure transactionPortion : transactionPortions) {
-            LoanTransactionType transactionType = transactionPortion.getTransactionType();
-            BigDecimal interestPortion = transactionPortion.getInterestPortion();
-            BigDecimal feePortion = transactionPortion.getFeeChargesPortion();
-            BigDecimal penaltyPortion = transactionPortion.getPenaltyChargesPortion();
-
-            if (transactionType.isAccrual()) {
-                receivableInterest = receivableInterest.plus(Money.of(currency, interestPortion));
-                receivableFee = receivableFee.plus(Money.of(currency, feePortion));
-                receivablePenalty = receivablePenalty.plus(Money.of(currency, penaltyPortion));
-            } else if (transactionType.isRepayment() || transactionType.isChargePayment() || transactionType.isAccrualAdjustment()) {
-                receivableInterest = receivableInterest.minus(Money.of(currency, interestPortion));
-                receivableFee = receivableFee.minus(Money.of(currency, feePortion));
-                receivablePenalty = receivablePenalty.minus(Money.of(currency, penaltyPortion));
-            }
-
-            if (receivableInterest.isLessThanZero()) {
-                receivableInterest = receivableInterest.zero();
-            }
-            if (receivableFee.isLessThanZero()) {
-                receivableFee = receivableFee.zero();
-            }
-            if (receivablePenalty.isLessThanZero()) {
-                receivablePenalty = receivablePenalty.zero();
-            }
-        }
-
-        return Map.of(Loan.INTEREST, receivableInterest, Loan.FEE, receivableFee, Loan.PENALTIES, receivablePenalty);
-    }
-
-    private void createAccrualTransactionAndUpdateChargesPaidBy(Loan loan, LocalDate foreClosureDate,
-            List<LoanTransaction> newAccrualTransactions, MonetaryCurrency currency, Money interestPortion, Money feePortion,
-            Money penaltyPortion, Money total, boolean includeForeclosureCharges) {
-        ExternalId accrualExternalId = externalIdFactory.create();
-        LoanTransaction accrualTransaction = LoanTransaction.accrueTransaction(loan, loan.getOffice(), foreClosureDate, total.getAmount(),
-                interestPortion.getAmount(), feePortion.getAmount(), penaltyPortion.getAmount(), accrualExternalId);
-        LocalDate fromDate = loan.getDisbursementDate();
-        if (loan.getAccruedTill() != null) {
-            fromDate = loan.getAccruedTill();
-        }
-        newAccrualTransactions.add(accrualTransaction);
-        Set<LoanChargePaidBy> accrualCharges = accrualTransaction.getLoanChargesPaid();
-        boolean fromDisbursement = DateUtils.isEqual(fromDate, loan.getDisbursementDate());
-        for (LoanCharge loanCharge : loan.getActiveCharges()) {
-            Money outstanding = loanCharge.getAmountOutstanding(currency);
-            if (loanCharge.isDueAtForeclosure()) {
-                if (includeForeclosureCharges) {
-                    attachChargeToAccrual(accrualTransaction, loanCharge, accrualCharges, loanCharge.getAmount(currency));
-                }
-                continue;
-            }
-            boolean isDue = loanCharge.isDueInPeriod(fromDate, foreClosureDate, fromDisbursement);
-            if (loanCharge.isActive() && !loanCharge.isPaid() && (isDue || loanCharge.isInstalmentFee())) {
-                attachChargeToAccrual(accrualTransaction, loanCharge, accrualCharges, outstanding);
-            }
-        }
-    }
-
     private void ensureAccrualTransactionMappings(final Loan loan, final boolean chargeOnDueDate) {
         final List<LoanChargePaidBy> entriesToProcess = loanChargePaidByRepository.findChargePaidByMappingsWithoutInstallmentNumber(loan);
 
@@ -1436,16 +1558,6 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
 
     public boolean isProgressiveAccrual(@NonNull Loan loan) {
         return loan.isProgressiveSchedule();
-    }
-
-    private void attachChargeToAccrual(LoanTransaction accrualTransaction, LoanCharge loanCharge, Set<LoanChargePaidBy> accrualCharges,
-            Money outstanding) {
-        if (!outstanding.isGreaterThanZero()) {
-            return;
-        }
-        LoanChargePaidBy loanChargePaidBy = new LoanChargePaidBy(accrualTransaction, loanCharge, outstanding.getAmount(), null,
-                configurationDomainService.getTaxRoundingMode());
-        accrualCharges.add(loanChargePaidBy);
     }
 
     @Override
