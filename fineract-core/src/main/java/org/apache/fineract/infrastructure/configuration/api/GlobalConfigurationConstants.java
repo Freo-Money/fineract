@@ -88,6 +88,7 @@ public final class GlobalConfigurationConstants {
 
     public static final String VALIDATE_FORECLOSURE_EXPECTED_AMOUNT = "validate-foreclosure-expected-amount";
     public static final String INSTALLMENT_DUE_WINDOW_DAYS = "installment-due-window-days";
+    public static final String ACCRUE_CLOSED_LOANS_DUE_DATE_LOOKBACK_DAYS = "accrue-closed-loans-due-date-lookback-days";
 
     private GlobalConfigurationConstants() {}
 }

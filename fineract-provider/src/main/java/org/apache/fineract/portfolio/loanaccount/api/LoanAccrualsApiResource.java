@@ -57,7 +57,14 @@ public class LoanAccrualsApiResource {
     @Consumes({ MediaType.APPLICATION_JSON })
     @Produces({ MediaType.APPLICATION_JSON })
     @Operation(summary = "Post accruals till date for a single loan", description = "Posts periodic accrual accounting entries for the given loan up to the specified tillDate. "
-            + "Same logic as the batch API POST /runaccruals but for one loan. The loan product must have periodic accrual accounting enabled. tillDate must not be in the future.")
+            + "Same logic as the batch API POST /runaccruals but for one loan. A loan closed or overpaid by repayment is accrued "
+            + "too: what is left of each installment is posted in full once its due date is on or before tillDate, dated on that due date, "
+            + "however old the installment is (on a loan never accrued since it closed this backfills every past installment). "
+            + "Closed-loan accrual is switched on and off, for this endpoint and for the job 'Add Periodic Accrual Transactions For Closed Loans' alike, "
+            + "by the global configuration accrue-closed-loans-due-date-lookback-days; its day value is used by the job only, to pick which loans to visit. "
+            + "It also requires the global configuration charge-accrual-date to be due-date, and it does not cover progressive schedule loans. "
+            + "The loan product must have periodic accrual accounting enabled. tillDate must not be in the future. "
+            + "When the loan cannot be accrued, or a closed loan has nothing due yet, the response carries changes.skippedReason.")
     @RequestBody(required = true, content = @Content(schema = @Schema(implementation = LoanAccrualsApiResourceSwagger.PostLoansLoanIdAccrualsPostTillDateRequest.class)))
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = LoanAccrualsApiResourceSwagger.PostLoansLoanIdAccrualsPostTillDateResponse.class))) })

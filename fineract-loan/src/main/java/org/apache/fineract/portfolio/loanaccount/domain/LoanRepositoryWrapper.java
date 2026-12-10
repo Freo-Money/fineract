@@ -298,6 +298,12 @@ public class LoanRepositoryWrapper {
         return repository.findLoansForPeriodicAccrual(accountingType, tillDate, futureCharges, LoanStatus.ACTIVE);
     }
 
+    public List<Long> findClosedLoanIdsForPeriodicAccrual(AccountingRuleType accountingType, LocalDate tillDate, LocalDate dueFrom) {
+        return repository.findClosedLoanIdsForPeriodicAccrual(accountingType, tillDate, dueFrom,
+                List.of(LoanStatus.CLOSED_OBLIGATIONS_MET, LoanStatus.OVERPAID),
+                List.of(LoanSubStatus.FORECLOSED, LoanSubStatus.CONTRACT_TERMINATION));
+    }
+
     public List<Loan> findLoansForAddAccrual(AccountingRuleType accountingType, LocalDate tillDate, boolean futureCharges) {
         return repository.findLoansForAddAccrual(accountingType, tillDate, futureCharges, LoanStatus.ACTIVE);
     }
