@@ -127,9 +127,13 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
         }
 
         if (!transactionsPostDisbursement.isEmpty()) {
+            // Loan-less transactions (projections, processor-level tests) have no parked-excess pool to reset;
+            // processTransaction tolerates them the same way.
             final Loan loan = transactionsPostDisbursement.get(0).getLoan();
-            loan.subtractFromTotalExcessPaymentAmount(
-                    Money.of(loan.getCurrency(), Optional.ofNullable(loan.getTotalExcessPaymentAmount()).orElse(BigDecimal.ZERO)));
+            if (loan != null) {
+                loan.subtractFromTotalExcessPaymentAmount(
+                        Money.of(loan.getCurrency(), Optional.ofNullable(loan.getTotalExcessPaymentAmount()).orElse(BigDecimal.ZERO)));
+            }
         }
 
         if (charges != null) {

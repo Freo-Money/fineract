@@ -2176,11 +2176,11 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService, Loa
                     .unrecognizedIncomePortion(unrecognizedIncomePortion).externalId(externalId).transfer(transfer)
                     .outstandingLoanBalance(outstandingLoanBalance).submittedOnDate(submittedOnDate).manuallyReversed(manuallyReversed)
                     .reversalExternalId(reversalExternalId).reversedOnDate(reversedOnDate).loanId(loanId).externalLoanId(externalLoanId)
-                    .classification(classificationData).transactionMetaData(transactionMetaData).dueWindowDays(dueWindowDays).createdById(createdById)
-                    .createdByUsername(createdByUsername).createdByFirstname(createdByFirstname).createdByLastname(createdByLastname)
-                    .createdOnDate(createdOnDate).updatedById(lastModifiedById).updatedByUsername(lastModifiedByUsername)
-                    .updatedByFirstname(lastModifiedByFirstname).updatedByLastname(lastModifiedByLastname).updatedOnDate(updatedOnDate)
-                    .build();
+                    .classification(classificationData).transactionMetaData(transactionMetaData).dueWindowDays(dueWindowDays)
+                    .createdById(createdById).createdByUsername(createdByUsername).createdByFirstname(createdByFirstname)
+                    .createdByLastname(createdByLastname).createdOnDate(createdOnDate).updatedById(lastModifiedById)
+                    .updatedByUsername(lastModifiedByUsername).updatedByFirstname(lastModifiedByFirstname)
+                    .updatedByLastname(lastModifiedByLastname).updatedOnDate(updatedOnDate).build();
         }
     }
 
