@@ -1133,6 +1133,16 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
             }
         }
 
+        // A transaction keeps one m_loan_transaction_repayment_schedule_mapping row per installment it paid into, and
+        // those rows are deleted together with the installments dropped below. The foreclosure accrual saves the loan
+        // before the transactions are replayed against the truncated schedule; a transaction still holding a deleted
+        // row at that point fails that save (EclipseLink merge of a removed entity). Drop those rows here, for the same
+        // transactions the replay processes: it re-creates their links on the new schedule.
+        for (final LoanTransaction loanTransaction : loanTransactionService.retrieveListOfTransactionsForReprocessing(loan)) {
+            loanTransaction.getLoanTransactionToRepaymentScheduleMappings()
+                    .removeIf(mapping -> !newInstallments.contains(mapping.getLoanRepaymentScheduleInstallment()));
+        }
+
         for (LoanDisbursementDetails loanDisbursementDetails : loan.getDisbursementDetails()) {
             if (loanDisbursementDetails.actualDisbursementDate() == null) {
                 totalPrincipal = Money.of(currency, totalPrincipal.getAmount().subtract(loanDisbursementDetails.principal()));
