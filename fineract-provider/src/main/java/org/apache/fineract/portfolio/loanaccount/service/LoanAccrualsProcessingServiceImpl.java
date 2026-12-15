@@ -47,7 +47,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -689,11 +688,14 @@ public class LoanAccrualsProcessingServiceImpl implements LoanAccrualsProcessing
     @NonNull
     private BigDecimal calcInterestTransactionWaivedAmount(@NonNull LoanRepaymentScheduleInstallment installment,
             @NonNull LocalDate tillDate) {
-        Predicate<LoanTransaction> transactionPredicate = t -> !t.isReversed() && t.isInterestWaiver()
-                && !DateUtils.isAfter(t.getTransactionDate(), tillDate);
-        return installment.getLoanTransactionToRepaymentScheduleMappings().stream()
-                .filter(tm -> transactionPredicate.test(tm.getLoanTransaction()))
-                .map(LoanTransactionToRepaymentScheduleMapping::getInterestPortion).reduce(BigDecimal.ZERO, MathUtil::add);
+        // Queried, not read from installment.getLoanTransactionToRepaymentScheduleMappings(): loading that collection
+        // here leaves it holding rows a later replay in the same unit of work deletes when it replaces a transaction
+        // (foreclosure accrues, then replays), and the next save of the loan fails on them.
+        if (installment.getId() == null) {
+            // not saved yet (the truncated installment of a foreclosure): no transaction is mapped to it
+            return BigDecimal.ZERO;
+        }
+        return MathUtil.nullToZero(loanTransactionRepository.findInterestWaivedAmountByInstallmentAndDate(installment, tillDate));
     }
 
     @NonNull

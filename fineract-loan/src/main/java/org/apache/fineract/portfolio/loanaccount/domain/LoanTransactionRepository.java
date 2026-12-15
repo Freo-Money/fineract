@@ -85,6 +85,18 @@ public interface LoanTransactionRepository extends JpaRepository<LoanTransaction
     BigDecimal findTotalUnrecognizedIncomeFromInterestWaiverByLoanAndDate(@Param("loan") Loan loan, @Param("toDate") LocalDate toDate);
 
     @Query("""
+                SELECT COALESCE(SUM(tm.interestPortion), 0)
+                FROM LoanTransactionToRepaymentScheduleMapping tm
+                JOIN tm.loanTransaction lt
+                WHERE tm.installment = :installment
+                AND lt.typeOf = org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType.WAIVE_INTEREST
+                AND lt.reversed = false
+                AND lt.dateOf <= :tillDate
+            """)
+    BigDecimal findInterestWaivedAmountByInstallmentAndDate(@Param("installment") LoanRepaymentScheduleInstallment installment,
+            @Param("tillDate") LocalDate tillDate);
+
+    @Query("""
             SELECT COALESCE(SUM(CASE WHEN lt.typeOf = org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType.ACCRUAL THEN lt.interestPortion
                  WHEN lt.typeOf = org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType.ACCRUAL_ADJUSTMENT THEN -lt.interestPortion
                  ELSE 0 END), 0)
