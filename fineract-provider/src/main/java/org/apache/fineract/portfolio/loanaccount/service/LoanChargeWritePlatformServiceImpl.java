@@ -460,6 +460,20 @@ public class LoanChargeWritePlatformServiceImpl implements LoanChargeWritePlatfo
 
         undoWaivedCharge(changes, loan, loanTransaction, loanChargePaidBy);
 
+        // With excess payment parking, a charge that is due again changes how earlier payments split between
+        // installments and the parked excess. Replaying here keeps the loan consistent at once, and an undo that would
+        // leave a later sweep or refund of parked excess without funds is refused now rather than by whatever replays
+        // the loan next (the overdue penalty job, the next repayment, a foreclosure).
+        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            reprocessLoanTransactionsService.reprocessTransactions(loan);
+            // As after adding a charge: on an installment already due, the charge is settled from the parked excess on
+            // that due date. Left open, the installment would be overdue and penalized while the money is parked. A due
+            // date before the loan's latest transaction is the exception: no sweep can be dated before that
+            // transaction, so the nightly job pays the charge on its run date.
+            this.loanAccountDomainService.settleParkedExcessForDueDatesFrom(loan, loanCharge.getEffectiveDueDate(), false);
+            this.loanAccountDomainService.setLoanDelinquencyTag(loan, DateUtils.getBusinessLocalDate());
+        }
+
         businessEventNotifierService.notifyPostBusinessEvent(new LoanWaiveChargeUndoBusinessEvent(loanCharge));
         businessEventNotifierService.notifyPostBusinessEvent(new LoanBalanceChangedBusinessEvent(loan));
         changes.put("principalPortion", loanTransaction.getPrincipalPortion());

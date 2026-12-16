@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -239,6 +240,14 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
         // installment due window: the correction keeps the N frozen on the original (the window is re-tested against
         // the new date during processing)
         newTransactionDetail.setDueWindowDays(transactionToAdjust.getDueWindowDays());
+        // The reversal below drops an interest waiver's links to the installments it was applied to, so the earliest of
+        // their due dates is read first: on a parking loan the parked excess is settled from that date afterwards.
+        final LocalDate waivedInterestDueDate = transactionToAdjust.isWaiveInterest()
+                && loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()
+                        ? transactionToAdjust.getLoanTransactionToRepaymentScheduleMappings().stream()
+                                .map(mapping -> mapping.getLoanRepaymentScheduleInstallment().getDueDate()).min(LocalDate::compareTo)
+                                .orElse(null)
+                        : null;
         adjustExistingTransaction(loan, newTransactionDetail, transactionToAdjust, scheduleGeneratorDTO, reversalTxnExternalId);
 
         loanAccrualsProcessingService.reprocessExistingAccruals(loan, true);
@@ -295,6 +304,21 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
                 && loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()
                 && passesTheDateRulesOfANewRepayment(loan, newTransactionDetail.getTransactionDate())) {
             this.loanAccountDomainService.settleParkedExcessAfterRepayment(loan, newTransactionDetail, holidayDetailDTO);
+        }
+
+        // Undoing a waiver makes what it covered due again. On an installment already due it is settled from the parked
+        // excess on that due date, as after adding a charge. Left to the nightly job it would be dated on the run date,
+        // and the installment would count as paid late while the money was parked. A due date before the loan's latest
+        // transaction is the exception: no sweep can be dated before that transaction, so the nightly job pays it.
+        // The waiver is reversed by now, so isChargesWaiver() and isInterestWaiver() no longer hold.
+        if (transactionToAdjust.isWaiveCharge() && loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            final LocalDate chargeDueDate = transactionToAdjust.getLoanChargesPaid().stream()
+                    .map(chargePaidBy -> chargePaidBy.getLoanCharge().getEffectiveDueDate()).filter(Objects::nonNull)
+                    .min(LocalDate::compareTo).orElse(null);
+            this.loanAccountDomainService.settleParkedExcessForDueDatesFrom(loan, chargeDueDate, false);
+        }
+        if (waivedInterestDueDate != null) {
+            this.loanAccountDomainService.settleParkedExcessForDueDatesFrom(loan, waivedInterestDueDate, false);
         }
 
         // Undoing a refund of parked excess puts the money back as if it had never left. A due date that has passed
