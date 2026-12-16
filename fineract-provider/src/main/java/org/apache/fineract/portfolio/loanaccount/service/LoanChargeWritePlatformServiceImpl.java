@@ -199,6 +199,7 @@ public class LoanChargeWritePlatformServiceImpl implements LoanChargeWritePlatfo
     }
 
     static final String UNFUNDED_EXCESS_SWEEP_ON_REPLAY = "error.msg.loan.excess.sweep.unfunded.on.replay";
+    static final String UNFUNDED_EXCESS_REFUND_ON_REPLAY = "error.msg.loan.excess.refund.unfunded.on.replay";
 
     /**
      * On a parking loan, a back-dated charge can reopen an installment that a repayment's parked money now pays first,
@@ -207,6 +208,15 @@ public class LoanChargeWritePlatformServiceImpl implements LoanChargeWritePlatfo
      * unchanged.
      */
     static RuntimeException refusalForUnfundedExcessSweep(final GeneralPlatformDomainRuleException e) {
+        if (UNFUNDED_EXCESS_REFUND_ON_REPLAY.equals(e.getGlobalisationMessageCode())) {
+            // The same cause, met by a refund paid out of the parked excess instead of a sweep. There may be no sweep
+            // to reverse, so the remedy differs.
+            return new LoanChargeCannotBeAddedException("loanCharge", "excess.refund.would.be.unfunded",
+                    "This charge cannot be added: with it, a refund of parked excess would pay out more than was parked on its date,"
+                            + " because money parked earlier would pay the charge's installment first. Date the charge after that"
+                            + " refund, or undo the refund and then add the charge.",
+                    e);
+        }
         if (!UNFUNDED_EXCESS_SWEEP_ON_REPLAY.equals(e.getGlobalisationMessageCode())) {
             return e;
         }

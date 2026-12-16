@@ -254,7 +254,8 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
         MoneyHolder overpaymentHolder = new MoneyHolder(Money.zero(currency));
         for (final LoanTransaction loanTransaction : transactionsToBeProcessed) {
             // TODO: analyze and remove this
-            if (!loanTransaction.getTypeOf().equals(LoanTransactionType.REFUND_FOR_ACTIVE_LOAN)) {
+            if (!loanTransaction.getTypeOf().equals(LoanTransactionType.REFUND_FOR_ACTIVE_LOAN)
+                    || loanTransaction.isRefundFromParkedExcess()) {
                 final Comparator<LoanRepaymentScheduleInstallment> byDate = Comparator
                         .comparing(LoanRepaymentScheduleInstallment::getDueDate);
                 installments.sort(byDate);
@@ -297,7 +298,11 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
                 handleWriteOff(loanTransaction, currency, installments);
             } else if (loanTransaction.isRefundForActiveLoan()) {
                 loanTransaction.resetDerivedComponents();
-                handleRefund(loanTransaction, currency, installments, charges);
+                if (loanTransaction.isRefundFromParkedExcess()) {
+                    handleRefundFromParkedExcess(loanTransaction, currency);
+                } else {
+                    handleRefund(loanTransaction, currency, installments, charges);
+                }
             } else if (loanTransaction.isCreditBalanceRefund()) {
                 recalculateCreditTransaction(changedTransactionDetail, loanTransaction, currency, installments, overpaymentHolder);
             } else if (loanTransaction.isChargeback()) {
@@ -315,7 +320,13 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
     public ChangedTransactionDetail processLatestTransaction(final LoanTransaction loanTransaction, final TransactionCtx ctx) {
         switch (loanTransaction.getTypeOf()) {
             case WRITEOFF -> handleWriteOff(loanTransaction, ctx.getCurrency(), ctx.getInstallments());
-            case REFUND_FOR_ACTIVE_LOAN -> handleRefund(loanTransaction, ctx.getCurrency(), ctx.getInstallments(), ctx.getCharges());
+            case REFUND_FOR_ACTIVE_LOAN -> {
+                if (loanTransaction.isRefundFromParkedExcess()) {
+                    handleRefundFromParkedExcess(loanTransaction, ctx.getCurrency());
+                } else {
+                    handleRefund(loanTransaction, ctx.getCurrency(), ctx.getInstallments(), ctx.getCharges());
+                }
+            }
             case CHARGEBACK -> handleChargeback(loanTransaction, ctx);
             case CHARGE_OFF -> handleChargeOff(loanTransaction, ctx);
             default -> {
@@ -351,6 +362,11 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
             final List<LoanRepaymentScheduleInstallment> installments, Set<LoanCharge> loanCharges) {
         Money unProcessed = Money.zero(currency);
         for (final LoanTransaction loanTransaction : transactionsPostDisbursement) {
+            if (loanTransaction.isRefundFromParkedExcess()) {
+                // Paid out of the parked excess: it touches no installment, and processTransaction would clear the
+                // portion that marks it.
+                continue;
+            }
             if (loanTransaction.isRepaymentLikeType() || loanTransaction.isInterestWaiver() || loanTransaction.isRecoveryRepayment()) {
                 loanTransaction.resetDerivedComponents();
             }
@@ -1302,6 +1318,32 @@ public abstract class AbstractLoanRepaymentScheduleTransactionProcessor implemen
     protected void handleCreditBalanceRefund(LoanTransaction loanTransaction, MonetaryCurrency currency,
             List<LoanRepaymentScheduleInstallment> installments, MoneyHolder overpaidAmountHolder) {
         processCreditTransaction(loanTransaction, overpaidAmountHolder, currency, installments);
+    }
+
+    /**
+     * A refund paid out of the parked excess (see {@link LoanTransaction#isRefundFromParkedExcess()}). It takes its
+     * excess payment portion out of the loan's parked amount and touches no installment, so unlike
+     * {@link #handleRefund} it neither maps to the schedule nor re-orders it.
+     * <p>
+     * On a replay the parked amount is rebuilt in date order, so it can come up short at this refund: a payment dated
+     * before it was reversed, or now has to settle an installment it did not owe when the refund was posted. The cash
+     * has left, so the operation being replayed is refused rather than the refund being cut.
+     */
+    protected void handleRefundFromParkedExcess(final LoanTransaction loanTransaction, final MonetaryCurrency currency) {
+        final Loan loan = loanTransaction.getLoan();
+        if (loan == null) {
+            return;
+        }
+        final Money refunded = loanTransaction.getExcessPayment(currency);
+        final Money available = Money.of(currency, loan.getTotalExcessPaymentAmount());
+        if (refunded.isGreaterThan(available)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.excess.refund.unfunded.on.replay",
+                    "Refund of parked excess of " + refunded.getAmount() + " dated " + loanTransaction.getTransactionDate() + " on loan "
+                            + loan.getId() + " exceeds the parked excess of " + available.getAmount()
+                            + " available on that date when replayed. Undo that refund first.",
+                    loan.getId(), refunded.getAmount(), available.getAmount(), loanTransaction.getTransactionDate());
+        }
+        loan.subtractFromTotalExcessPaymentAmount(refunded);
     }
 
     protected void handleRefund(LoanTransaction loanTransaction, MonetaryCurrency currency,

@@ -297,6 +297,15 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
             this.loanAccountDomainService.settleParkedExcessAfterRepayment(loan, newTransactionDetail, holidayDetailDTO);
         }
 
+        // Undoing a refund of parked excess puts the money back as if it had never left. A due date that has passed
+        // since the refund was swept only for what the refund had left, or not at all. It is settled now, dated on that
+        // due date, and the penalties levied for it since are removed. The nightly job does that only for a due date
+        // that has no sweep at all, and would pay the rest dated on its run date. Where those penalties cannot be
+        // removed (an NPA loan, the penalty reconcile disabled) a past due date stays with the job.
+        if (transactionToAdjust.isRefundFromParkedExcess()) {
+            this.loanAccountDomainService.settleParkedExcessDueDatesAfterRefundUndo(loan, transactionToAdjust.getTransactionDate());
+        }
+
         this.loanAccountDomainService.setLoanDelinquencyTag(loan, DateUtils.getBusinessLocalDate());
 
         LoanAdjustTransactionBusinessEvent.Data eventData = new LoanAdjustTransactionBusinessEvent.Data(transactionToAdjust);
@@ -371,17 +380,29 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
         // returned (the replay refuses it as an unfunded sweep). The sweep transactions must be reversed first.
         // A sweep's own parked portion (what it could not apply on a replay) is exempt: removing a sweep only ever
         // returns money to the pool, so it can never leave a later sweep unfunded.
-        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking() && !transactionForAdjustment.isRepaymentFromExcessAmount()) {
+        // A refund paid out of the parked excess is exempt for the same reason: its portion is money it took out of
+        // the pool, and undoing it puts that money back. The same money may also have been refunded rather than swept,
+        // so the remedy names both.
+        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking() && !transactionForAdjustment.isRepaymentFromExcessAmount()
+                && !transactionForAdjustment.isRefundFromParkedExcess()) {
             final MonetaryCurrency loanCurrency = loan.getCurrency();
             final Money parkedByTransaction = transactionForAdjustment.getExcessPayment(loanCurrency);
             if (parkedByTransaction.isGreaterThanZero()) {
                 final Money availableExcess = Money.of(loanCurrency, loan.getTotalExcessPaymentAmount());
                 if (parkedByTransaction.isGreaterThan(availableExcess)) {
                     throw new InvalidLoanTransactionTypeException("transaction", "parked.excess.already.consumed",
-                            "The parked excess of this transaction has already been applied to installments. Reverse the "
-                                    + "'Repayment From Excess Amount' transaction(s) first.");
+                            "The parked excess of this transaction has already been applied to installments or refunded. Reverse the "
+                                    + "later 'Repayment From Excess Amount' transaction(s) and refund(s) of parked excess first.");
                 }
             }
+        }
+        // Undoing a refund paid out of the parked excess returns the money to the pool, which only the nightly job
+        // moves on: it applies it on an active loan and reclassifies it to overpayment on a paid-off one. In any other
+        // status the money would stay parked on a loan the job never settles.
+        if (transactionForAdjustment.isRefundFromParkedExcess()
+                && !(loan.getStatus().isActive() || loan.isClosedObligationsMet() || loan.getStatus().isOverpaid())) {
+            throw new InvalidLoanTransactionTypeException("transaction", "excess.refund.undo.not.allowed.in.loan.status",
+                    "A refund of parked excess can only be undone while the loan is active, closed with obligations met or overpaid.");
         }
 
         loanChargeValidator.validateRepaymentTypeTransactionNotBeforeAChargeRefund(transactionForAdjustment.getLoan(),

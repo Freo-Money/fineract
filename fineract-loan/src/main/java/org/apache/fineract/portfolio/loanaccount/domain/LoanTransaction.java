@@ -727,6 +727,16 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
         return this.getTypeOf().isRepaymentFromExcessAmount();
     }
 
+    /**
+     * A refund paid out of the loan's parked excess: a REFUND_FOR_ACTIVE_LOAN that carries an excess payment portion.
+     * On such a refund the portion is the amount taken out of the parked excess (on a repayment it is the amount
+     * parked). It touches no installment. A refund without the portion un-pays installments paid in advance, as before.
+     * True for a reversed refund as well.
+     */
+    public boolean isRefundFromParkedExcess() {
+        return LoanTransactionType.REFUND_FOR_ACTIVE_LOAN.equals(getTypeOf()) && MathUtil.isGreaterThanZero(this.excessPaymentPortion);
+    }
+
     public boolean isRepaymentLikeType() {
         return isRepayment() || isMerchantIssuedRefund() || isPayoutRefund() || isGoodwillCredit() || isChargeRefund()
                 || isChargeAdjustment() || isDownPayment() || isInterestPaymentWaiver() || isInterestRefund()

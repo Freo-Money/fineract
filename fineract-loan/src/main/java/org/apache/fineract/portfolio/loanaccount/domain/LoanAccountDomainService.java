@@ -62,6 +62,15 @@ public interface LoanAccountDomainService {
     LoanTransaction makeRefundForActiveLoan(Long accountId, CommandProcessingResultBuilder builderResult, LocalDate transactionDate,
             BigDecimal transactionAmount, PaymentDetail paymentDetail, String noteText, ExternalId txnExternalId);
 
+    /**
+     * Refunds money out of the parked excess of a loan with excess payment parking. The refund is dated on the business
+     * date, takes at most the parked amount less what installments due that day still owe, is refused while an
+     * installment is overdue, and never un-pays an installment (unlike {@link #makeRefundForActiveLoan}, which refunds
+     * money paid in advance on the schedule).
+     */
+    LoanTransaction makeRefundFromParkedExcess(Long accountId, CommandProcessingResultBuilder builderResult, LocalDate transactionDate,
+            BigDecimal transactionAmount, PaymentDetail paymentDetail, String noteText, ExternalId txnExternalId);
+
     void updateLoanCollateralStatus(Set<LoanCollateralManagement> loanCollateralManagementSet, boolean isReleased);
 
     /**
@@ -145,4 +154,16 @@ public interface LoanAccountDomainService {
      * sweep (e.g. a closed accounting period) surfaces as a platform domain rule exception.
      */
     void settleMissedParkedExcessDueDates(Loan loan, LocalDate businessDate);
+
+    /**
+     * After a refund of parked excess is undone: sweeps each installment due date after {@code refundDate} up to the
+     * business date, dated on that due date, so the installments that fell due while the money was out are paid as if
+     * it had never left. The same due dates as {@link #settleParkedExcessForDueDatesFrom} takes after a back-dated
+     * repayment, with two differences. A due date before the business date is swept only where the penalties levied for
+     * its lateness can be removed: not on an NPA loan and not with the penalty reconcile disabled, as in
+     * {@link #settleMissedParkedExcessDueDates}; such a due date is settled by the nightly job on its run date. And the
+     * penalties are reconciled to a due date only when one dated after it is active, as the reconcile also reverses the
+     * accruals dated after that due date.
+     */
+    void settleParkedExcessDueDatesAfterRefundUndo(Loan loan, LocalDate refundDate);
 }

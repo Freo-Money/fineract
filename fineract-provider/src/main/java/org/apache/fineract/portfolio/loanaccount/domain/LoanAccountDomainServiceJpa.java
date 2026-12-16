@@ -766,6 +766,78 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
     public LoanTransaction makeRefundForActiveLoan(Long accountId, CommandProcessingResultBuilder builderResult, LocalDate transactionDate,
             BigDecimal transactionAmount, PaymentDetail paymentDetail, String noteText, ExternalId txnExternalId) {
         final Loan loan = this.loanAccountAssembler.assembleFrom(accountId);
+        return postRefundForActiveLoan(loan, builderResult, transactionDate, transactionAmount, paymentDetail, noteText, txnExternalId,
+                false);
+    }
+
+    @Override
+    public LoanTransaction makeRefundFromParkedExcess(Long accountId, CommandProcessingResultBuilder builderResult,
+            LocalDate transactionDate, BigDecimal transactionAmount, PaymentDetail paymentDetail, String noteText,
+            ExternalId txnExternalId) {
+        final Loan loan = this.loanAccountAssembler.assembleFrom(accountId);
+        validateRefundFromParkedExcess(loan, transactionDate, transactionAmount);
+        return postRefundForActiveLoan(loan, builderResult, transactionDate, transactionAmount, paymentDetail, noteText, txnExternalId,
+                true);
+    }
+
+    private static final String EXCESS_REFUND_SUB_TYPE = "EXCESS_REFUND";
+
+    /**
+     * The rules of a refund paid out of the parked excess, checked before the rules every refund shares. The amount
+     * limit and the overdue rule come from {@link ParkedExcessRefundLimit}, which the refund template uses too.
+     */
+    void validateRefundFromParkedExcess(final Loan loan, final LocalDate transactionDate, final BigDecimal transactionAmount) {
+        final Long loanId = loan.getId();
+        if (!loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.refund.excess.parking.not.enabled",
+                    "Loan: " + loanId + " does not have excess payment parking enabled.", loanId);
+        }
+        final LocalDate businessDate = DateUtils.getBusinessLocalDate();
+        if (!DateUtils.isEqual(transactionDate, businessDate)) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.refund.excess.date.must.be.business.date",
+                    "A refund of parked excess must be dated on the business date " + businessDate + "; " + transactionDate
+                            + " is not allowed.",
+                    transactionDate, businessDate);
+        }
+        if (!loan.getStatus().isActive()) {
+            final String remedy = loan.getStatus().isOverpaid() ? " Use credit balance refund for an overpaid loan." : "";
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.refund.excess.loan.not.active",
+                    "Loan: " + loanId + " is not active; parked excess can only be refunded on an active loan." + remedy, loanId);
+        }
+        final ParkedExcessRefundLimit limit = ParkedExcessRefundLimit.of(loan, businessDate);
+        if (!limit.matchesTransactions()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.refund.excess.parked.amount.mismatch",
+                    "Loan: " + loanId + " has " + limit.parked().getAmount() + " stored as parked excess, but its transactions add up to "
+                            + limit.parkedInTransactions().getAmount()
+                            + ". Nothing can be refunded until they agree: reprocess the loan's transactions and check the result.",
+                    loanId, limit.parked().getAmount(), limit.parkedInTransactions().getAmount());
+        }
+        if (!limit.parked().isGreaterThanZero()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.refund.no.parked.excess",
+                    "Loan: " + loanId + " holds no parked excess to refund.", loanId);
+        }
+        if (limit.hasOverdueInstallment()) {
+            final LoanRepaymentScheduleInstallment overdue = limit.oldestOverdue();
+            final BigDecimal outstanding = overdue.getTotalOutstanding(loan.getCurrency()).getAmount();
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.refund.excess.installment.overdue",
+                    "Loan: " + loanId + " has an installment due on " + overdue.getDueDate() + " with " + outstanding
+                            + " outstanding while " + limit.parked().getAmount() + " is parked. Run the job 'Loan Payment From Excess"
+                            + " Amount' (or wait for its next run) so the parked excess is applied to it, then refund what is left.",
+                    loanId, overdue.getDueDate(), outstanding, limit.parked().getAmount());
+        }
+        final Money refundAmount = Money.of(loan.getCurrency(), transactionAmount);
+        if (!refundAmount.isGreaterThanZero() || refundAmount.isGreaterThan(limit.refundable())) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.refund.exceeds.refundable.excess",
+                    "Refund amount " + refundAmount.getAmount() + " must be greater than zero and not more than the refundable parked"
+                            + " excess " + limit.refundable().getAmount() + " (parked " + limit.parked().getAmount()
+                            + ", kept for installments and charges already due " + limit.dueNow().getAmount() + ").",
+                    refundAmount.getAmount(), limit.refundable().getAmount(), limit.parked().getAmount(), limit.dueNow().getAmount());
+        }
+    }
+
+    private LoanTransaction postRefundForActiveLoan(final Loan loan, final CommandProcessingResultBuilder builderResult,
+            final LocalDate transactionDate, final BigDecimal transactionAmount, final PaymentDetail paymentDetail, final String noteText,
+            final ExternalId txnExternalId, final boolean fromParkedExcess) {
         checkClientOrGroupActive(loan);
         loanTransactionValidator.validateTransactionDateNotBeforeLastUserTransactionDate(loan, transactionDate, null);
         businessEventNotifierService.notifyPreBusinessEvent(new LoanRefundPreBusinessEvent(loan));
@@ -779,6 +851,12 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
         }
         final LoanTransaction newRefundTransaction = LoanTransaction.refundForActiveLoan(loan.getOffice(), refundAmount, paymentDetail,
                 transactionDate, txnExternalId);
+        if (fromParkedExcess) {
+            // The portion marks the refund as paid out of the parked excess: the transaction processor, the journal
+            // entries and every replay read it instead of the loan's parking flag.
+            newRefundTransaction.setExcessPayment(refundAmount);
+            newRefundTransaction.updateTransactionMetaData(new TransactionMetaData(EXCESS_REFUND_SUB_TYPE).serialize());
+        }
         loanTransactionValidator.validateRefundDateIsAfterLastRepayment(loan, newRefundTransaction.getTransactionDate());
         final boolean allowTransactionsOnHoliday = this.configurationDomainService.allowTransactionsOnHolidayEnabled();
         final List<Holiday> holidays = this.holidayRepository.findByOfficeIdAndGreaterThanDate(loan.getOfficeId(), transactionDate,
@@ -1478,6 +1556,31 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
         settleDueDates(loan, missedDueDates, true, true);
     }
 
+    @Override
+    public void settleParkedExcessDueDatesAfterRefundUndo(final Loan loan, final LocalDate refundDate) {
+        if (!loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking() || !hasParkedExcess(loan) || !loan.getStatus().isActive()) {
+            return;
+        }
+        // A sweep dated on a past due date goes with the penalty reconcile, which removes the penalties levied for the
+        // lateness. Where the reconcile does not run, that sweep would show the installment met on time while those
+        // penalties stay, so the past due dates keep the nightly job's run-date sweep, as in
+        // settleMissedParkedExcessDueDates: on an NPA loan (the reconcile levies what the penalty job skips there) and
+        // where the reconcile is disabled.
+        final LoanOverduePenaltyPreTransactionEventService penaltyService = overduePenaltyEventServiceProvider.getIfAvailable();
+        final boolean pastDueDates = !loan.isNpa() && penaltyService != null && penaltyService.isOverduePenaltyReconcileEnabled(loan);
+        // The business date's own due date is swept either way: it is not late, so it needs no reconcile, and the job's
+        // run for today may be over, so left to the next run the installment would be paid a day late.
+        final LocalDate businessDate = DateUtils.getBusinessLocalDate();
+        final LocalDate notBefore = sweepableFrom(loan, true);
+        final List<LocalDate> dueDates = loan.getRepaymentScheduleInstallments().stream().map(LoanRepaymentScheduleInstallment::getDueDate)
+                .filter(dueDate -> DateUtils.isAfter(dueDate, refundDate) && !DateUtils.isAfter(dueDate, businessDate)
+                        && !DateUtils.isBefore(dueDate, notBefore) && (pastDueDates || !DateUtils.isBefore(dueDate, businessDate)))
+                .distinct().sorted().toList();
+        // The reconcile reverses every accrual dated after the due date, so it only runs when a penalty dated after the
+        // due date is there to remove.
+        settleDueDates(loan, dueDates, pastDueDates, true);
+    }
+
     /**
      * Sweeps each due date, dated on it, while money is parked. With {@code reconcilePenalties} the overdue penalties
      * are reconciled to the due date first (with {@code onlyToRemovePenalties}, only when an active penalty is dated
@@ -1508,10 +1611,12 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
      * check is enforced it cannot precede the latest user transaction (what is left is swept on the business date).
      * Where back-dating is allowed and {@code beforeLaterTransactions} is set, it may: what the sweep draws has been in
      * the pool since its due date (due installments are settled before anything parks), so no later sweep loses its
-     * funding. A later charge refund still refuses any repayment-type transaction dated before it, so that stays the
-     * floor. Other date rules (client transfer date, closed accounting period, hold-guarantee products) are not
-     * predicted here: a back-dated repayment has already passed them at an earlier date, and the nightly job falls back
-     * to its run-date sweep when one refuses.
+     * funding. A later refund of parked excess keeps its funding as well: the sweep is sized from what is parked now,
+     * which is already net of that refund, and a sweep that would still leave it short is refused on replay. A later
+     * charge refund still refuses any repayment-type transaction dated before it, so that stays the floor. Other date
+     * rules (client transfer date, closed accounting period, hold-guarantee products) are not predicted here: a
+     * back-dated repayment has already passed them at an earlier date, and the nightly job falls back to its run-date
+     * sweep when one refuses.
      */
     private LocalDate sweepableFrom(final Loan loan, final boolean beforeLaterTransactions) {
         if (beforeLaterTransactions && !configurationDomainService.isEnforceLoanTransactionNotBeforeLastUserTransactionEnabled()) {
@@ -1532,7 +1637,9 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
     }
 
     private static boolean isOpen(final LoanRepaymentScheduleInstallment installment, final MonetaryCurrency currency) {
-        return !installment.isObligationsMet() && installment.getTotalOutstanding(currency).isGreaterThanZero();
+        // One rule for the sweep and for a refund of parked excess, so a refund is refused for exactly what the job
+        // sweeps.
+        return ParkedExcessRefundLimit.isOpen(installment, currency);
     }
 
     private boolean hasOpenInstallmentDueOnOrBefore(final Loan loan, final LocalDate date) {
