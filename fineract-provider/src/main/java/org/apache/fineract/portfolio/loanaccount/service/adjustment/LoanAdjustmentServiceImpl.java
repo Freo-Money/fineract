@@ -26,12 +26,14 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.infrastructure.core.data.ApiParameterError;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResultBuilder;
 import org.apache.fineract.infrastructure.core.data.DataValidatorBuilder;
 import org.apache.fineract.infrastructure.core.domain.ExternalId;
+import org.apache.fineract.infrastructure.core.exception.AbstractPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.MathUtil;
@@ -79,6 +81,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.orm.jpa.JpaSystemException;
 import org.springframework.stereotype.Component;
 
+@Slf4j
 @RequiredArgsConstructor
 @Component
 public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
@@ -285,6 +288,15 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
         loanAccrualsProcessingService.processAccrualsOnInterestRecalculation(loan, loan.isInterestBearingAndInterestRecalculationEnabled(),
                 true);
 
+        // The replacement of an adjusted repayment is a new repayment: on a parking loan the due dates it now covers
+        // are swept on their dates, and a payoff moves what is still parked to overpayment, exactly as when a repayment
+        // is posted. Before the delinquency tag, so the tag sees the installments those sweeps settle.
+        if (thereIsNewTransaction && newTransactionDetail.isRepaymentLikeType()
+                && loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()
+                && passesTheDateRulesOfANewRepayment(loan, newTransactionDetail.getTransactionDate())) {
+            this.loanAccountDomainService.settleParkedExcessAfterRepayment(loan, newTransactionDetail, holidayDetailDTO);
+        }
+
         this.loanAccountDomainService.setLoanDelinquencyTag(loan, DateUtils.getBusinessLocalDate());
 
         LoanAdjustTransactionBusinessEvent.Data eventData = new LoanAdjustTransactionBusinessEvent.Data(transactionToAdjust);
@@ -312,6 +324,27 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
                 .withGroupId(loan.getGroupId()) //
                 .withLoanId(loan.getId()) //
                 .with(changes).build();
+    }
+
+    /**
+     * A new repayment is checked against the client transfer date and (hold-guarantee products) the last transaction
+     * date before it is saved, so the sweeps that follow it, all dated later, pass those rules too. An adjustment is
+     * only checked against the date of the transaction it replaces. When the replacement's own date would not pass, a
+     * sweep dated after it could be refused and take the whole adjustment with it: nothing is swept here then, and the
+     * nightly job settles the loan on its run date, as it did before adjustments settled at all.
+     */
+    private boolean passesTheDateRulesOfANewRepayment(final Loan loan, final LocalDate transactionDate) {
+        try {
+            loanTransactionValidator.validateActivityNotBeforeClientOrGroupTransferDate(loan, LoanEvent.LOAN_REPAYMENT_OR_WAIVER,
+                    transactionDate);
+            loanTransactionValidator.validateActivityNotBeforeLastTransactionDate(loan, transactionDate,
+                    LoanEvent.LOAN_REPAYMENT_OR_WAIVER);
+            return true;
+        } catch (AbstractPlatformDomainRuleException e) {
+            log.info("Loan [id={}]: the adjusted repayment dated {} would not pass as a new repayment ({}); its parked excess is left to "
+                    + "the nightly job.", loan.getId(), transactionDate, e.getGlobalisationMessageCode());
+            return false;
+        }
     }
 
     public void adjustExistingTransaction(final Loan loan, final LoanTransaction newTransactionDetail,

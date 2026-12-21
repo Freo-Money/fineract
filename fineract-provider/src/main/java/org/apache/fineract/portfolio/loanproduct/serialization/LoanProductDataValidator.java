@@ -233,6 +233,14 @@ public final class LoanProductDataValidator {
     public static final String OPENING_SQUARE_BRACKET = "[";
     public static final String CLOSING_SQUARE_BRACKET = "]";
     public static final String DOT = ".";
+    /**
+     * Statuses in which a loan with excess payment parking can still post, or come back to posting, parked money. Only
+     * the final ones are left out: rejected, withdrawn and sold. A loan closed as rescheduled is not final: reversing
+     * one of its transactions reopens it while it has an outstanding balance.
+     */
+    static final List<LoanStatus> PARKING_STATUSES_BLOCKING_ACCOUNTING_RULE_CHANGE = List.of(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL,
+            LoanStatus.APPROVED, LoanStatus.ACTIVE, LoanStatus.TRANSFER_IN_PROGRESS, LoanStatus.TRANSFER_ON_HOLD, LoanStatus.OVERPAID,
+            LoanStatus.CLOSED_OBLIGATIONS_MET, LoanStatus.CLOSED_WRITTEN_OFF, LoanStatus.CLOSED_RESCHEDULE_OUTSTANDING_AMOUNT);
 
     private final FromJsonHelper fromApiJsonHelper;
     private final LoanRepaymentScheduleTransactionProcessorFactory loanRepaymentScheduleTransactionProcessorFactory;
@@ -1929,13 +1937,14 @@ public final class LoanProductDataValidator {
         // Loans keep their own copy of the parking flag, and leaving accrual-periodic accounting drops the parking
         // mapping: every loan that still parks would then journal parked cash nowhere (cash) or fail (upfront). Turning
         // the product flag off only affects new loans, so it does not lift this. Closed loans count too: reversing a
-        // sweep reopens a closed loan, and its next sweep would then be journaled under the new rule. Loans in any
-        // other status that still hold a parked pool also count.
+        // sweep reopens a closed loan, and its next sweep would then be journaled under the new rule. So do loans that
+        // can become active again: a transfer in progress or on hold, a written-off loan (the write-off can be
+        // undone) and a loan closed as rescheduled (reversing one of its transactions reopens it). Loans in any other
+        // status that still hold a parked pool also count.
         if (accountingRuleType != null && !AccountingValidations.isAccrualPeriodicBasedAccounting(accountingRuleType)
                 && loanProduct.getAccountingRule() != null
-                && AccountingValidations.isAccrualPeriodicBasedAccounting(loanProduct.getAccountingRule().getValue())
-                && loanRepository.countLoansWithExcessPaymentParking(loanProduct.getId(), List.of(LoanStatus.SUBMITTED_AND_PENDING_APPROVAL,
-                        LoanStatus.APPROVED, LoanStatus.ACTIVE, LoanStatus.OVERPAID, LoanStatus.CLOSED_OBLIGATIONS_MET)) > 0) {
+                && AccountingValidations.isAccrualPeriodicBasedAccounting(loanProduct.getAccountingRule().getValue()) && loanRepository
+                        .countLoansWithExcessPaymentParking(loanProduct.getId(), PARKING_STATUSES_BLOCKING_ACCOUNTING_RULE_CHANGE) > 0) {
             baseDataValidator.reset().parameter(ACCOUNTING_RULE).failWithCode("not.allowed.while.loans.have.excess.payment.parking");
         }
 

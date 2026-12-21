@@ -129,6 +129,15 @@ public interface LoanAccountDomainService {
     void settleParkedExcessForDueDatesFrom(Loan loan, LocalDate fromDate, boolean reconcilePenalties);
 
     /**
+     * The parking steps that follow a repayment once it is saved, for a new repayment and for the replacement of an
+     * adjusted one alike. A repayment dated before the business date parks on its own date, so the due dates that have
+     * passed since are swept on their dates (see {@link #settleParkedExcessForDueDatesFrom}); then, when the loan is
+     * fully paid while money is still parked, that money is reclassified to overpayment. Nothing is done on a loan
+     * without parking.
+     */
+    void settleParkedExcessAfterRepayment(Loan loan, LoanTransaction repaymentTransaction, HolidayDetailDTO holidayDetailDto);
+
+    /**
      * For the nightly job: sweeps each due date the job missed (an open installment due before {@code businessDate} and
      * after the loan's latest sweep), dated on that due date, reconciling the overdue penalties to it first when one
      * dated after it is active. Nothing is done for an NPA loan, when the penalty reconcile is disabled, or for a due

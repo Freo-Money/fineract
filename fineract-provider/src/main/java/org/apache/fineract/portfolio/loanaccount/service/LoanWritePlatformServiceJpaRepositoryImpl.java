@@ -1310,6 +1310,16 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                             + " reverse the transaction instead",
                     transactionId);
         }
+        // No chargeback on a loan with excess payment parking at all. Its amount can fall due on its own date (the
+        // last due date, or after maturity) or be absorbed by an overpayment, and on these loans a replay orders a
+        // chargeback after every transaction of its date (LoanTransactionComparator): a repayment posted after it on
+        // that date would then be split differently from how it was posted. Reverse the repayment instead.
+        if (loanTransaction.getLoan().getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.chargeback.not.allowed.on.excess.parking.loan",
+                    "Loan transaction:" + transactionId + " chargeback not allowed because loan " + loanId
+                            + " has excess payment parking enabled; reverse the transaction instead",
+                    transactionId);
+        }
 
         Loan loan = this.loanAssembler.assembleFrom(loanId);
         if (this.accountTransfersReadPlatformService.isAccountTransfer(transactionId, PortfolioAccountType.LOAN)) {
@@ -3608,6 +3618,21 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 break;
             }
         }
+        // The undo reverses the repayments posted after this disbursal (which may have parked money), but not a
+        // sweep of the parked excess: the sweep would outlive the money it spent. Refused instead; reversing the
+        // sweep first returns its money to the pool.
+        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            loan.getLoanTransactions().stream()
+                    .filter(transaction -> transaction.isRepaymentFromExcessAmount() && transaction.isNotReversed()
+                            && !DateUtils.isBefore(transaction.getTransactionDate(), lastTransactionDate)
+                            && transaction.getId().compareTo(lastDisbursalTransaction.getId()) > 0)
+                    .findFirst().ifPresent(sweep -> {
+                        throw new GeneralPlatformDomainRuleException("error.msg.loan.undo.last.disbursal.not.allowed.after.excess.sweep",
+                                "Cannot undo the last disbursement of loan " + loan.getId()
+                                        + " while a 'Repayment From Excess Amount' posted after it exists. Reverse that transaction first.",
+                                loan.getId(), sweep.getId());
+                    });
+        }
         final LoanDisbursementDetails disbursementDetail = loan.getDisbursementDetails(lastTransactionDate,
                 lastDisbursalTransaction.getAmount());
         loanBalanceService.updateLoanToLastDisbursalState(loan, disbursementDetail);
@@ -3685,6 +3710,9 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             }
         }
 
+        // Before the summary: its overpayment figure is net of the parked pool, and a reversed repayment may have
+        // parked part of it.
+        loan.recomputeTotalExcessPaymentAmountFromTransactions();
         loanBalanceService.updateLoanSummaryDerivedFields(loan);
 
         if (loan.isAutoRepaymentForDownPaymentEnabled()) {

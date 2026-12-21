@@ -305,6 +305,50 @@ class ExcessPaymentParkingTransactionProcessorTest {
         assertEquals("error.msg.loan.excess.sweep.unfunded.on.replay", exception.getGlobalisationMessageCode());
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strategies")
+    void refundOfMoneyPaidAheadAfterASameDateSweepLeavesTheSweepAlone(final String name,
+            final AbstractLoanRepaymentScheduleTransactionProcessor processor) {
+        assertRefundAndSweepOnOneDate(processor, true);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strategies")
+    void refundOfMoneyPaidAheadBeforeASameDateSweepGivesTheSameResult(final String name,
+            final AbstractLoanRepaymentScheduleTransactionProcessor processor) {
+        // The order a replay uses: the refund has no same-date rank, the sweep sorts after it.
+        assertRefundAndSweepOnOneDate(processor, false);
+    }
+
+    /**
+     * A refund for an active loan can only return money sitting on an installment due after its date; on a parking loan
+     * that is a charge paid ahead. A sweep dated the same day settles the installment due that day. Neither touches the
+     * other's installment, so the result is the same whichever is processed first.
+     */
+    private void assertRefundAndSweepOnOneDate(final AbstractLoanRepaymentScheduleTransactionProcessor processor,
+            final boolean sweepFirst) {
+        final LoanRepaymentScheduleInstallment dueToday = installment(1, DISBURSED, DUE_1);
+        final LoanRepaymentScheduleInstallment dueLater = installment(2, DUE_1, DUE_2, BigDecimal.valueOf(200), BigDecimal.ZERO);
+        dueLater.payFeeChargesComponent(DUE_1, Money.of(CURRENCY, BigDecimal.valueOf(200)));
+        final List<LoanRepaymentScheduleInstallment> installments = onLoan(new ArrayList<>(List.of(dueToday, dueLater)));
+        pool.set(EMI);
+        final LoanTransaction sweep = sweep(DUE_1, EMI);
+        final LoanTransaction refund = transaction(LoanTransactionType.REFUND_FOR_ACTIVE_LOAN, DUE_1, BigDecimal.valueOf(200));
+
+        for (final LoanTransaction transaction : sweepFirst ? List.of(sweep, refund) : List.of(refund, sweep)) {
+            process(processor, transaction, installments);
+        }
+
+        assertMoney(BigDecimal.ZERO, outstanding(dueToday));
+        assertMoney(EMI, sweep.getPrincipalPortion(CURRENCY).plus(sweep.getInterestPortion(CURRENCY)).getAmount());
+        assertMoney(BigDecimal.ZERO, sweep.getExcessPayment(CURRENCY).getAmount());
+        assertMoney(BigDecimal.ZERO, pool.get());
+        // The fee paid ahead is owed again, and nothing else on that installment was touched.
+        assertMoney(BigDecimal.valueOf(3320), outstanding(dueLater));
+        assertMoney(BigDecimal.valueOf(200), refund.getFeeChargesPortion(CURRENCY).getAmount());
+        assertMoney(BigDecimal.ZERO, refund.getPrincipalPortion(CURRENCY).plus(refund.getInterestPortion(CURRENCY)).getAmount());
+    }
+
     @Test
     void bpiRepaymentCollectedAtDisbursementIsNotParked() {
         Mockito.when(loan.isBpiCollectedAtDisbursement()).thenReturn(true);

@@ -328,14 +328,7 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
         // changes to closed
         disableStandingInstructionsLinkedToClosedLoan(loan);
 
-        // A repayment value-dated before due dates that have since passed parks on its own date. Settle those due dates
-        // from the pool now, each dated on its due date, as the nightly job would have done had the money arrived in
-        // time. Runs before the payoff reclassification, which then finds nothing left to move.
-        if (newRepaymentTransaction.isRepayment() && DateUtils.isBeforeBusinessDate(transactionDate)) {
-            settleParkedExcessForDueDatesFrom(loan, transactionDate.plusDays(1), true);
-        }
-
-        reclassifyParkedExcessOnPayoff(loan, newRepaymentTransaction, holidayDetailDto);
+        settleParkedExcessAfterRepayment(loan, newRepaymentTransaction, holidayDetailDto);
 
         if (loan.getLoanType().isIndividualAccount()) {
             // Mark Post Dated Check as paid.
@@ -1326,6 +1319,20 @@ public class LoanAccountDomainServiceJpa implements LoanAccountDomainService {
 
             }
         }
+    }
+
+    @Override
+    public void settleParkedExcessAfterRepayment(final Loan loan, final LoanTransaction repaymentTransaction,
+            final HolidayDetailDTO holidayDetailDto) {
+        // A repayment value-dated before due dates that have since passed parks on its own date. Settle those due dates
+        // from the pool now, each dated on its due date, as the nightly job would have done had the money arrived in
+        // time. Runs before the payoff reclassification, which then finds nothing left to move.
+        final LocalDate transactionDate = repaymentTransaction.getTransactionDate();
+        if (repaymentTransaction.isRepayment() && DateUtils.isBeforeBusinessDate(transactionDate)) {
+            settleParkedExcessForDueDatesFrom(loan, transactionDate.plusDays(1), true);
+        }
+
+        reclassifyParkedExcessOnPayoff(loan, repaymentTransaction, holidayDetailDto);
     }
 
     /**

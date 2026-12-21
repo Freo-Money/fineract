@@ -400,6 +400,62 @@ class LoanAccountDomainServiceJpaExcessParkingTest {
     }
 
     @Test
+    void aBackDatedRepaymentSweepsTheDueDatesAfterItsOwnDate() {
+        pool.set(BigDecimal.valueOf(6240));
+        lenient().when(loan.getLastUserTransactionDate()).thenReturn(LocalDate.of(2027, 1, 25));
+
+        service.settleParkedExcessAfterRepayment(loan, repaymentDated(LocalDate.of(2027, 1, 25)), null);
+
+        final InOrder inOrder = Mockito.inOrder(penaltyService, service);
+        inOrder.verify(penaltyService).reconcileOverduePenaltiesUpToDate(loan, DUE_1);
+        inOrder.verify(service).makeRepayment(eq(LoanTransactionType.REPAYMENT_FROM_EXCESS_AMOUNT), eq(loan), eq(DUE_1),
+                argThat(amount -> amount.compareTo(EMI) == 0), any(), any(), any(), anyBoolean(), any(), anyBoolean(), any(), any(),
+                anyBoolean());
+        inOrder.verify(penaltyService).reconcileOverduePenaltiesUpToDate(loan, DUE_2);
+        verifySweep(times(1), DUE_2, EMI);
+        // The two due-date sweeps emptied the pool, so the payoff step that follows has nothing left to move.
+        verifySweepCount(2);
+    }
+
+    @Test
+    void aRepaymentDatedOnADueDateLeavesThatDueDateToItself() {
+        pool.set(BigDecimal.valueOf(6240));
+        lenient().when(loan.getLastUserTransactionDate()).thenReturn(DUE_1);
+
+        service.settleParkedExcessAfterRepayment(loan, repaymentDated(DUE_1), null);
+
+        // The repayment itself pays what is due on its own date; only later due dates are swept.
+        verifySweep(never(), DUE_1, EMI);
+        verifySweep(times(1), DUE_2, BigDecimal.valueOf(6240));
+        verifySweepCount(1);
+    }
+
+    @Test
+    void aRepaymentDatedTodaySweepsNoDueDateAndReclassifiesThePoolOnPayoff() {
+        pool.set(BigDecimal.valueOf(500));
+        payOffSchedule();
+        lenient().when(loan.getLastUserTransactionDate()).thenReturn(BUSINESS_DATE);
+
+        service.settleParkedExcessAfterRepayment(loan, repaymentDated(BUSINESS_DATE), null);
+
+        verify(penaltyService, never()).reconcileOverduePenaltiesUpToDate(any(), any());
+        verifySweep(times(1), BUSINESS_DATE, BigDecimal.valueOf(500));
+        verifySweepCount(1);
+    }
+
+    @Test
+    void aBackDatedTransactionThatIsNotARepaymentSweepsNoDueDate() {
+        pool.set(BigDecimal.valueOf(6240));
+        lenient().when(loan.getLastUserTransactionDate()).thenReturn(LocalDate.of(2027, 1, 25));
+
+        // Only a repayment parks, so only a repayment can have brought money for the due dates that followed it.
+        service.settleParkedExcessAfterRepayment(loan, transactionDated(LocalDate.of(2027, 1, 25)), null);
+
+        verify(penaltyService, never()).reconcileOverduePenaltiesUpToDate(any(), any());
+        verifySweepCount(0);
+    }
+
+    @Test
     void nothingIsPostedWithoutAPoolOrWithoutParking() {
         pool.set(null);
         service.settleParkedExcessForDueDatesFrom(loan, LocalDate.of(2027, 1, 31), true);
@@ -434,6 +490,12 @@ class LoanAccountDomainServiceJpaExcessParkingTest {
     private static LoanTransaction transactionDated(final LocalDate date) {
         final LoanTransaction transaction = Mockito.mock(LoanTransaction.class);
         lenient().when(transaction.getTransactionDate()).thenReturn(date);
+        return transaction;
+    }
+
+    private static LoanTransaction repaymentDated(final LocalDate date) {
+        final LoanTransaction transaction = transactionDated(date);
+        lenient().when(transaction.isRepayment()).thenReturn(true);
         return transaction;
     }
 
