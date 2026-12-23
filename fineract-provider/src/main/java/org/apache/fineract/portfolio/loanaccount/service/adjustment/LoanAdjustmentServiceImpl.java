@@ -341,8 +341,10 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
                     LoanEvent.LOAN_REPAYMENT_OR_WAIVER);
             return true;
         } catch (AbstractPlatformDomainRuleException e) {
-            log.info("Loan [id={}]: the adjusted repayment dated {} would not pass as a new repayment ({}); its parked excess is left to "
-                    + "the nightly job.", loan.getId(), transactionDate, e.getGlobalisationMessageCode());
+            log.warn(
+                    "Loan [id={}]: the adjusted repayment dated {} would not pass as a new repayment ({}); nothing is swept now, the "
+                            + "dues its parked excess covers stay open until the nightly job.",
+                    loan.getId(), transactionDate, e.getGlobalisationMessageCode());
             return false;
         }
     }
