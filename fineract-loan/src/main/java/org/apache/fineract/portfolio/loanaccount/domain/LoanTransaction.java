@@ -132,6 +132,9 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
     @Column(name = "charge_refund_charge_type", length = 1, unique = true)
     private String chargeRefundChargeType;
 
+    @Column(name = "excess_payment_portion", scale = 6, precision = 19)
+    private BigDecimal excessPaymentPortion;
+
     @OneToMany(cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.LAZY, mappedBy = "loanTransaction")
     private Set<LoanCollateralManagement> loanCollateralManagementSet = new HashSet<>();
 
@@ -356,8 +359,13 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
             newTransaction.setLoanReAgeParameter(loanTransaction.getLoanReAgeParameter().getCopy(newTransaction));
         }
         newTransaction.setClassification(loanTransaction.getClassification());
-        newTransaction.updateTransactionMetaData(loanTransaction.getTransactionMetaData());
         newTransaction.setDueWindowDays(loanTransaction.getDueWindowDays());
+        // The parked-excess marker must survive the copy: replay honours it (see the parking flow in
+        // AbstractLoanRepaymentScheduleTransactionProcessor#processTransaction).
+        newTransaction.excessPaymentPortion = loanTransaction.excessPaymentPortion;
+        // Sub-types (FORECLOSURE on the closing transaction, EXCESS_SETTLEMENT on parked/re-parked amounts)
+        // identify the transaction to consumers and drive replay; a replacement must keep them.
+        newTransaction.updateTransactionMetaData(loanTransaction.getTransactionMetaData());
         return newTransaction;
     }
 
@@ -457,7 +465,8 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
                 && loanTransaction.getInterestPortion(currency).isEqualTo(newLoanTransaction.getInterestPortion(currency))
                 && loanTransaction.getFeeChargesPortion(currency).isEqualTo(newLoanTransaction.getFeeChargesPortion(currency))
                 && loanTransaction.getPenaltyChargesPortion(currency).isEqualTo(newLoanTransaction.getPenaltyChargesPortion(currency))
-                && loanTransaction.getOverPaymentPortion(currency).isEqualTo(newLoanTransaction.getOverPaymentPortion(currency));
+                && loanTransaction.getOverPaymentPortion(currency).isEqualTo(newLoanTransaction.getOverPaymentPortion(currency))
+                && loanTransaction.getExcessPayment(currency).isEqualTo(newLoanTransaction.getExcessPayment(currency));
     }
 
     public LoanTransaction(final Loan loan, final Office office, final LoanTransactionType typeOf, final LocalDate dateOf,
@@ -658,6 +667,10 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
                 .nullToZero(MathUtil.add(getPrincipalPortion(), getInterestPortion(), getFeeChargesPortion(), getPenaltyChargesPortion()));
     }
 
+    public void setExcessPayment(final Money excessPayment) {
+        this.excessPaymentPortion = MathUtil.zeroToNull(MathUtil.toBigDecimal(excessPayment));
+    }
+
     public void setOverPayments(final Money overPayment) {
         this.overPaymentPortion = MathUtil.zeroToNull(MathUtil.toBigDecimal(overPayment));
     }
@@ -680,6 +693,10 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
 
     public Money getOverPaymentPortion(final MonetaryCurrency currency) {
         return Money.of(currency, this.overPaymentPortion);
+    }
+
+    public Money getExcessPayment(final MonetaryCurrency currency) {
+        return Money.of(currency, this.excessPaymentPortion);
     }
 
     public Money getAmount(final MonetaryCurrency currency) {
@@ -706,10 +723,14 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
         this.manuallyAdjustedOrReversed = true;
     }
 
+    public boolean isRepaymentFromExcessAmount() {
+        return this.getTypeOf().isRepaymentFromExcessAmount();
+    }
+
     public boolean isRepaymentLikeType() {
         return isRepayment() || isMerchantIssuedRefund() || isPayoutRefund() || isGoodwillCredit() || isChargeRefund()
                 || isChargeAdjustment() || isDownPayment() || isInterestPaymentWaiver() || isInterestRefund()
-                || isCapitalizedIncomeAdjustment();
+                || isCapitalizedIncomeAdjustment() || (isRepaymentFromExcessAmount() && isNotReversed());
     }
 
     public boolean isTypeAllowedForChargeback() {

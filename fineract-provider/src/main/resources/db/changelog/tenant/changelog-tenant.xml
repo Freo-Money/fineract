@@ -265,4 +265,5 @@
     <include file="parts/1071_add_validate_foreclosure_expected_amount_configuration.xml" relativeToChangelogFile="true" />
     <include file="parts/1073_add_periodic_accrual_for_closed_loans_job.xml" relativeToChangelogFile="true" />
     <include file="parts/1077_add_installment_due_window_days_configuration.xml" relativeToChangelogFile="true" />
+    <include file="parts/1072_excess_payment_parking.xml" relativeToChangelogFile="true" />
 </databaseChangeLog>

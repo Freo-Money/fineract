@@ -1216,7 +1216,12 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 .orElseThrow(() -> new LoanTransactionNotFoundException(command.entityId(), command.getLoanId()));
 
         Loan loan = this.loanAssembler.assembleFrom(loanId);
-        if (loan.getStatus().isClosed() && loan.getLoanSubStatus() != null && loan.getLoanSubStatus().equals(LoanSubStatus.FORECLOSED)) {
+        // On a parking loan, a foreclosure that used a parked pool larger than the payable leaves the loan OVERPAID
+        // (surplus to refund), not closed; it must not be reopened either. Loans without parking keep the existing
+        // rule: only a closed foreclosed loan is refused.
+        final boolean foreclosureCannotBeReopened = loan.getStatus().isClosed()
+                || (loan.getStatus().isOverpaid() && loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking());
+        if (foreclosureCannotBeReopened && loan.getLoanSubStatus() != null && loan.getLoanSubStatus().equals(LoanSubStatus.FORECLOSED)) {
             final String defaultUserMessage = "The loan cannot reopened as it is foreclosed.";
             throw new LoanForeclosureException("loan.cannot.be.reopened.as.it.is.foreclosured", defaultUserMessage, loanId);
         }
@@ -1295,6 +1300,24 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             throw new PlatformServiceUnavailableException(
                     "error.msg.loan.chargeback.operation.not.allowed", "Loan transaction:" + transactionId
                             + " chargeback not allowed for loan transaction type, its type is " + loanTransaction.getTypeOf().getCode(),
+                    transactionId);
+        }
+        // Part of this repayment sits in the parked-excess pool; the chargeback processor only knows installments, so
+        // it would return the money while leaving the pool (and the parking liability) inflated. Reverse it instead.
+        if (loanTransaction.getExcessPayment(loanTransaction.getLoan().getCurrency()).isGreaterThanZero()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.chargeback.not.allowed.on.parked.repayment",
+                    "Loan transaction:" + transactionId + " chargeback not allowed because part of it is parked as excess payment;"
+                            + " reverse the transaction instead",
+                    transactionId);
+        }
+        // No chargeback on a loan with excess payment parking at all. Its amount can fall due on its own date (the
+        // last due date, or after maturity) or be absorbed by an overpayment, and on these loans a replay orders a
+        // chargeback after every transaction of its date (LoanTransactionComparator): a repayment posted after it on
+        // that date would then be split differently from how it was posted. Reverse the repayment instead.
+        if (loanTransaction.getLoan().getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.chargeback.not.allowed.on.excess.parking.loan",
+                    "Loan transaction:" + transactionId + " chargeback not allowed because loan " + loanId
+                            + " has excess payment parking enabled; reverse the transaction instead",
                     transactionId);
         }
 
@@ -1500,6 +1523,14 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     + " backdated transaction is not allowed. Transaction date cannot be earlier than the charge-off date of the loan",
                     loanId);
         }
+        // The customer's parked money would stay in the parking liability of a written-off loan, which the nightly
+        // job does not sweep.
+        if (loan.getTotalExcessPaymentAmount() != null && loan.getTotalExcessPaymentAmount().compareTo(BigDecimal.ZERO) > 0) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.writeoff.not.allowed.with.parked.excess",
+                    "Loan: " + loanId + " Write-off is not allowed while it holds parked excess payment of "
+                            + loan.getTotalExcessPaymentAmount() + ". Refund or settle the parked amount first.",
+                    loanId, loan.getTotalExcessPaymentAmount());
+        }
         businessEventNotifierService.notifyPreBusinessEvent(new LoanWrittenOffPreBusinessEvent(loan));
         entityDatatableChecksWritePlatformService.runTheCheckForProduct(loanId, EntityTables.LOAN.getName(),
                 StatusEnum.WRITE_OFF.getValue(), EntityTables.LOAN.getForeignKeyColumnNameOnDatatable(), loan.productId());
@@ -1585,6 +1616,14 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                     + loanId
                     + " backdated transaction is not allowed. Transaction date cannot be earlier than the charge-off date of the loan",
                     loanId);
+        }
+        // Closing writes off an outstanding within the in-arrears tolerance, which the parked money already covers; the
+        // whole pool would then be reclassified to overpayment and refunded.
+        if (loan.getTotalExcessPaymentAmount() != null && loan.getTotalExcessPaymentAmount().compareTo(BigDecimal.ZERO) > 0) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.close.not.allowed.with.parked.excess",
+                    "Loan: " + loanId + " Close is not allowed while it holds parked excess payment of "
+                            + loan.getTotalExcessPaymentAmount() + ". Refund or settle the parked amount first.",
+                    loanId, loan.getTotalExcessPaymentAmount());
         }
 
         businessEventNotifierService.notifyPreBusinessEvent(new LoanCloseBusinessEvent(loan));
@@ -1675,6 +1714,13 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         if (loan.isChargedOff()) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.is.charged.off",
                     "Loan: " + loanId + " Close as rescheduled is not allowed. Loan Account is Charged-off", loanId);
+        }
+        // The rescheduled status is outside the nightly excess job, so a parked pool would be stranded there.
+        if (loan.getTotalExcessPaymentAmount() != null && loan.getTotalExcessPaymentAmount().compareTo(BigDecimal.ZERO) > 0) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.close.rescheduled.not.allowed.with.parked.excess",
+                    "Loan: " + loanId + " Close as rescheduled is not allowed while it holds parked excess payment of "
+                            + loan.getTotalExcessPaymentAmount() + ". Refund or settle the parked amount first.",
+                    loanId, loan.getTotalExcessPaymentAmount());
         }
         removeLoanCycle(loan);
         businessEventNotifierService.notifyPreBusinessEvent(new LoanCloseAsRescheduleBusinessEvent(loan));
@@ -2824,19 +2870,19 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         LoanTransaction foreclosureTransaction = this.loanAccountDomainService.foreCloseLoan(loan, transactionDate, noteText, externalId,
                 foreclosureChargePercentageMap, changes, expectedForeclosureAmount);
 
-        if (StringUtils.isNotBlank(noteText)) {
+        if (StringUtils.isNotBlank(noteText) && foreclosureTransaction != null) {
             changes.put(LoanApiConstants.noteParameterName, noteText);
             final Note note = Note.loanTransactionNote(loan, foreclosureTransaction, noteText);
             this.noteRepository.save(note);
         }
 
         final CommandProcessingResultBuilder commandProcessingResultBuilder = new CommandProcessingResultBuilder();
-        return commandProcessingResultBuilder //
-                .withLoanId(loanId) //
-                .withEntityId(foreclosureTransaction.getId()) //
-                .withEntityExternalId(foreclosureTransaction.getExternalId()) //
-                .with(changes) //
-                .build();
+        commandProcessingResultBuilder.withLoanId(loanId).with(changes);
+        if (foreclosureTransaction != null) {
+            commandProcessingResultBuilder.withEntityId(foreclosureTransaction.getId())
+                    .withEntityExternalId(foreclosureTransaction.getExternalId());
+        }
+        return commandProcessingResultBuilder.build();
     }
 
     @Override
@@ -2862,6 +2908,12 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         if (loan.isChargedOff()) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.is.already.charged.off",
                     "Loan: " + loanId + " is already charged-off", loanId);
+        }
+        // The charged-off repayment journal entries do not book the parked excess portion, so a parking loan that is
+        // charged off would lose parked cash from the ledger. Not supported until that accounting exists.
+        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.chargeoff.not.supported.with.excess.parking",
+                    "Loan: " + loanId + " charge-off is not supported for loans with excess payment parking enabled", loanId);
         }
         if (DateUtils.isBefore(transactionDate, loan.getLastUserTransactionDate())) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.charge.off.is.before.than.the.last.user.transaction",
@@ -3361,6 +3413,9 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             }
         }
         loan.getLoanTransactions().retainAll(retainTransactions);
+        // No replay follows this reversal, so the parked-excess pool must be rebuilt here (it would otherwise keep
+        // funding sweeps with money whose parking entries have just been reversed).
+        loan.recomputeTotalExcessPaymentAmountFromTransactions();
     }
 
     private Optional<LoanTransaction> closeAsWrittenOff(final Loan loan, final JsonCommand command, final Map<String, Object> changes,
@@ -3563,6 +3618,21 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 break;
             }
         }
+        // The undo reverses the repayments posted after this disbursal (which may have parked money), but not a
+        // sweep of the parked excess: the sweep would outlive the money it spent. Refused instead; reversing the
+        // sweep first returns its money to the pool.
+        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            loan.getLoanTransactions().stream()
+                    .filter(transaction -> transaction.isRepaymentFromExcessAmount() && transaction.isNotReversed()
+                            && !DateUtils.isBefore(transaction.getTransactionDate(), lastTransactionDate)
+                            && transaction.getId().compareTo(lastDisbursalTransaction.getId()) > 0)
+                    .findFirst().ifPresent(sweep -> {
+                        throw new GeneralPlatformDomainRuleException("error.msg.loan.undo.last.disbursal.not.allowed.after.excess.sweep",
+                                "Cannot undo the last disbursement of loan " + loan.getId()
+                                        + " while a 'Repayment From Excess Amount' posted after it exists. Reverse that transaction first.",
+                                loan.getId(), sweep.getId());
+                    });
+        }
         final LoanDisbursementDetails disbursementDetail = loan.getDisbursementDetails(lastTransactionDate,
                 lastDisbursalTransaction.getAmount());
         loanBalanceService.updateLoanToLastDisbursalState(loan, disbursementDetail);
@@ -3640,6 +3710,9 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             }
         }
 
+        // Before the summary: its overpayment figure is net of the parked pool, and a reversed repayment may have
+        // parked part of it.
+        loan.recomputeTotalExcessPaymentAmountFromTransactions();
         loanBalanceService.updateLoanSummaryDerivedFields(loan);
 
         if (loan.isAutoRepaymentForDownPaymentEnabled()) {
@@ -3662,6 +3735,7 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
                 journalEntryPoster.postJournalEntriesForLoanTransaction(transaction, false, false);
             });
         }
+        loan.recomputeTotalExcessPaymentAmountFromTransactions();
     }
 
     public void closeAsMarkedForReschedule(final Loan loan, final JsonCommand command, final Map<String, Object> changes) {
