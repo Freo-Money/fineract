@@ -143,6 +143,7 @@ import org.apache.fineract.portfolio.loanaccount.domain.LoanTransaction;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionRepaymentPeriodData;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionRepository;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType;
+import org.apache.fineract.portfolio.loanaccount.domain.ParkedExcessRefundLimit;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanNotFoundException;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanTransactionNotFoundException;
 import org.apache.fineract.portfolio.loanaccount.loanschedule.data.LoanScheduleData;
@@ -2673,6 +2674,22 @@ public class LoanReadPlatformServiceImpl implements LoanReadPlatformService, Loa
 
         final Collection<PaymentTypeData> paymentOptions = this.paymentTypeReadPlatformService.retrieveAllPaymentTypes();
         final Loan loan = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId, true);
+        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            // On a loan with excess payment parking the refund is paid out of the parked excess and must be dated on
+            // the business date: offer the amount and the date the refund command accepts (nothing while an
+            // installment is overdue or the loan is not active).
+            final LocalDate businessDate = DateUtils.getBusinessLocalDate();
+            final BigDecimal refundable = loan.getStatus().isActive()
+                    ? ParkedExcessRefundLimit.of(loan, businessDate).refundable().getAmount()
+                    : BigDecimal.ZERO;
+            // Built here rather than by retrieveRefundTemplate, which dates the template on the calendar date and is
+            // shared with the credit balance refund template.
+            final CurrencyData currencyData = this.applicationCurrencyRepository.findOneWithNotFoundDetection(loan.getCurrency()).toData();
+            return LoanTransactionData.builder().type(LoanEnumerations.transactionType(LoanTransactionType.REFUND_FOR_ACTIVE_LOAN))
+                    .currency(currencyData).date(businessDate).amount(refundable).netDisbursalAmount(loan.getNetDisbursalAmount())
+                    .paymentTypeOptions(paymentOptions).externalId(ExternalId.empty()).manuallyReversed(false).loanId(loanId)
+                    .externalLoanId(loan.getExternalId()).build();
+        }
         // The date-aware overload, so the template offers exactly what the refund will accept. The cap in
         // checkIfLoanIsPaidInAdvance uses the strict boundary; showing the looser figure here would let an operator
         // request an amount that is then rejected.

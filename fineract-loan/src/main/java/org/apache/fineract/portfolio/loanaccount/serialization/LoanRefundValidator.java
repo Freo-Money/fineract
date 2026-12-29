@@ -131,7 +131,9 @@ public final class LoanRefundValidator {
                 .plus(loanTransaction.getInterestPortion(currency)) //
                 .plus(loanTransaction.getFeeChargesPortion(currency)) //
                 .plus(loanTransaction.getPenaltyChargesPortion(currency)) //
-                .plus(loanTransaction.getOverPaymentPortion(currency));
+                .plus(loanTransaction.getOverPaymentPortion(currency)) //
+                // A refund paid out of the parked excess is placed there, not on the schedule (empty otherwise).
+                .plus(loanTransaction.getExcessPayment(currency));
         return loanTransaction.getAmount(currency).minus(allocated);
     }
 

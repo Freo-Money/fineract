@@ -525,6 +525,17 @@ public class AccountTransfersWritePlatformServiceImpl implements AccountTransfer
         final Long fromLoanAccountId = command.longValueOfParameterNamed(fromAccountIdParamName);
         final Loan fromLoanAccount = this.loanAccountAssembler.assembleFrom(fromLoanAccountId);
 
+        // No refund by transfer on a loan with excess payment parking. Such a loan refunds out of its parked excess,
+        // through refundByCash. This command refunds what is paid on later installments instead: on these loans that
+        // is not the money paid early, which is parked, but a charge that was already due there, and the refund would
+        // un-pay it.
+        if (fromLoanAccount.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.refund.by.transfer.not.supported.with.excess.parking",
+                    "Loan: " + fromLoanAccountId + " refund by transfer is not supported for loans with excess payment parking enabled;"
+                            + " refund the parked excess with refundByCash instead",
+                    fromLoanAccountId);
+        }
+
         // Assessed as of the transfer date, matching refundByCash: a backdated transfer refund must be judged against
         // the installments that were still in the future then, not against wall-clock time.
         final BigDecimal paidInAdvance = this.loanReadPlatformService.retrieveTotalPaidInAdvance(fromLoanAccountId, transactionDate)

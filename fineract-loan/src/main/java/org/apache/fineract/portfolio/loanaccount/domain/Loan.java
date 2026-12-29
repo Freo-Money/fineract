@@ -1379,10 +1379,18 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom<Long> {
 
     /**
      * The pool is only ever moved by processing; paths that reverse transactions without a replay (undo disbursal) must
-     * rebuild it from what is left: parked markers of live transactions minus live sweeps. A sweep's own marker is the
-     * part it could not apply and kept parked, so it counts as parked too.
+     * rebuild it from what is left: parked markers of live transactions minus live sweeps and minus what live refunds
+     * paid out of it. A sweep's own marker is the part it could not apply and kept parked, so it counts as parked too.
      */
     public void recomputeTotalExcessPaymentAmountFromTransactions() {
+        this.totalExcessPaymentAmount = MathUtil.zeroToNull(MathUtil.negativeToZero(parkedExcessFromTransactions()));
+    }
+
+    /**
+     * What the live transactions say is parked. Equal to the stored amount on a consistent loan; negative when more was
+     * swept or refunded than was ever parked.
+     */
+    public BigDecimal parkedExcessFromTransactions() {
         BigDecimal parked = BigDecimal.ZERO;
         BigDecimal swept = BigDecimal.ZERO;
         for (final LoanTransaction transaction : this.loanTransactions) {
@@ -1392,9 +1400,14 @@ public class Loan extends AbstractAuditableWithUTCDateTimeCustom<Long> {
             if (transaction.isRepaymentFromExcessAmount()) {
                 swept = swept.add(MathUtil.nullToZero(transaction.getAmount()));
             }
+            if (transaction.isRefundFromParkedExcess()) {
+                // On a refund the portion is money taken out of the parked excess, not money parked.
+                swept = swept.add(MathUtil.nullToZero(transaction.getExcessPayment(getCurrency()).getAmount()));
+                continue;
+            }
             parked = parked.add(MathUtil.nullToZero(transaction.getExcessPayment(getCurrency()).getAmount()));
         }
-        this.totalExcessPaymentAmount = MathUtil.zeroToNull(MathUtil.subtractToZero(parked, swept));
+        return parked.subtract(swept);
     }
 
     public BigDecimal getTotalExcessPaymentAmount() {

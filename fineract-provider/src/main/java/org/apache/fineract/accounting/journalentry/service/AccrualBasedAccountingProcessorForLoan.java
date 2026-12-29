@@ -2686,6 +2686,15 @@ public class AccrualBasedAccountingProcessorForLoan implements AccountingProcess
                     paymentTypeId, loanId, transactionId, transactionDate, overPaymentAmount);
         }
 
+        // A refund paid out of the parked excess carries the amount as its excess payment portion (empty on any other
+        // refund): it hands back money a repayment credited to the parking liability, so that liability is debited.
+        final BigDecimal excessPaymentAmount = loanTransactionDTO.getExcessPayment();
+        if (MathUtil.isGreaterThanZero(excessPaymentAmount)) {
+            totalDebitAmount = totalDebitAmount.add(excessPaymentAmount);
+            this.helper.createDebitJournalEntryForLoan(office, currencyCode, AccrualAccountsForLoan.EXCESS_PAYMENT_PARKING.getValue(),
+                    loanProductId, paymentTypeId, loanId, transactionId, transactionDate, excessPaymentAmount);
+        }
+
         if (MathUtil.isGreaterThanZero(totalDebitAmount)) {
             /*** create a single debit entry (or reversal) for the entire amount **/
             this.helper.createCreditJournalEntryForLoan(office, currencyCode, AccrualAccountsForLoan.FUND_SOURCE.getValue(), loanProductId,

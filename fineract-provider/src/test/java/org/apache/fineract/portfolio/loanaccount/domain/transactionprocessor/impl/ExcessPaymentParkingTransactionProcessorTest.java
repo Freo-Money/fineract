@@ -349,6 +349,108 @@ class ExcessPaymentParkingTransactionProcessorTest {
         assertMoney(BigDecimal.ZERO, refund.getPrincipalPortion(CURRENCY).plus(refund.getInterestPortion(CURRENCY)).getAmount());
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strategies")
+    void refundOfParkedExcessDrawsFromThePoolAndTouchesNoInstallment(final String name,
+            final AbstractLoanRepaymentScheduleTransactionProcessor processor) {
+        final List<LoanRepaymentScheduleInstallment> installments = schedule();
+        pool.set(BigDecimal.valueOf(5000));
+        final LoanTransaction refund = excessRefund(LocalDate.of(2027, 1, 20), BigDecimal.valueOf(2000));
+
+        final Money overpaid = process(processor, refund, installments);
+
+        assertMoney(BigDecimal.ZERO, overpaid.getAmount());
+        assertMoney(BigDecimal.valueOf(3000), pool.get());
+        assertMoney(EMI, outstanding(installments.get(0)));
+        assertMoney(EMI, outstanding(installments.get(1)));
+        assertEquals(List.of(DUE_1, DUE_2), installments.stream().map(LoanRepaymentScheduleInstallment::getDueDate).toList());
+        assertMoney(BigDecimal.valueOf(2000), refund.getExcessPayment(CURRENCY).getAmount());
+        assertMoney(BigDecimal.ZERO, refund.getPrincipalPortion(CURRENCY).getAmount());
+        assertMoney(BigDecimal.ZERO, refund.getInterestPortion(CURRENCY).getAmount());
+        assertMoney(BigDecimal.ZERO, refund.getOverPaymentPortion(CURRENCY).getAmount());
+        assertTrue(refund.getLoanTransactionToRepaymentScheduleMappings().isEmpty());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strategies")
+    void refundOfParkedExcessLargerThanThePoolIsRefused(final String name,
+            final AbstractLoanRepaymentScheduleTransactionProcessor processor) {
+        final List<LoanRepaymentScheduleInstallment> installments = schedule();
+        pool.set(BigDecimal.valueOf(1000));
+        final LoanTransaction refund = excessRefund(LocalDate.of(2027, 1, 20), BigDecimal.valueOf(2000));
+
+        final GeneralPlatformDomainRuleException exception = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> process(processor, refund, installments));
+
+        assertEquals("error.msg.loan.excess.refund.unfunded.on.replay", exception.getGlobalisationMessageCode());
+        assertMoney(BigDecimal.valueOf(1000), pool.get());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strategies")
+    void refundWithoutAParkedPortionStillUnpaysTheSchedule(final String name,
+            final AbstractLoanRepaymentScheduleTransactionProcessor processor) {
+        // The refund that existed before parking: it reopens what was paid ahead and leaves the pool alone.
+        final List<LoanRepaymentScheduleInstallment> installments = schedule();
+        installments.get(1).payPrincipalComponent(LocalDate.of(2027, 1, 10), Money.of(CURRENCY, BigDecimal.valueOf(1000)));
+        pool.set(BigDecimal.valueOf(5000));
+        final LoanTransaction refund = refund(LocalDate.of(2027, 1, 20), BigDecimal.valueOf(600));
+
+        process(processor, refund, installments);
+
+        final LoanRepaymentScheduleInstallment second = installments.stream().filter(i -> DUE_2.equals(i.getDueDate())).findFirst()
+                .orElseThrow();
+        assertMoney(BigDecimal.valueOf(2720), outstanding(second));
+        assertMoney(BigDecimal.valueOf(600), refund.getPrincipalPortion(CURRENCY).getAmount());
+        assertMoney(BigDecimal.ZERO, refund.getExcessPayment(CURRENCY).getAmount());
+        assertMoney(BigDecimal.valueOf(5000), pool.get());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strategies")
+    void replayRebuildsThePoolAroundARefundOfParkedExcess(final String name,
+            final AbstractLoanRepaymentScheduleTransactionProcessor processor) {
+        final List<LoanRepaymentScheduleInstallment> installments = schedule();
+        final LoanTransaction repayment = repayment(LocalDate.of(2027, 1, 10), BigDecimal.valueOf(6240));
+        final LoanTransaction sweep = sweep(DUE_1, EMI);
+        final LoanTransaction refund = excessRefund(LocalDate.of(2027, 2, 10), BigDecimal.valueOf(3000));
+        final List<LoanTransaction> transactions = new ArrayList<>(List.of(repayment, sweep, refund));
+        // A stale pool: the replay starts from zero and rebuilds it.
+        pool.set(BigDecimal.valueOf(777));
+
+        // Twice: the second pass replays the portions the first one stamped and must land on the same result.
+        for (int pass = 0; pass < 2; pass++) {
+            processor.reprocessLoanTransactions(DISBURSED, transactions, CURRENCY, installments, new HashSet<>());
+
+            assertMoney(BigDecimal.valueOf(120), pool.get());
+            assertMoney(BigDecimal.ZERO, outstanding(installments.get(0)));
+            assertMoney(EMI, outstanding(installments.get(1)));
+            assertMoney(BigDecimal.valueOf(6240), repayment.getExcessPayment(CURRENCY).getAmount());
+            assertMoney(BigDecimal.valueOf(3000), refund.getExcessPayment(CURRENCY).getAmount());
+            assertMoney(BigDecimal.ZERO, refund.getPrincipalPortion(CURRENCY).getAmount());
+            assertTrue(refund.getLoanTransactionToRepaymentScheduleMappings().isEmpty());
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strategies")
+    void replayRefusesARefundOfParkedExcessLeftWithoutFunds(final String name,
+            final AbstractLoanRepaymentScheduleTransactionProcessor processor) {
+        // The sweep of 02-01 takes 3,120 of the 6,240 parked, so only 3,120 is left for a refund of 3,200.
+        final List<LoanRepaymentScheduleInstallment> installments = schedule();
+        final LoanTransaction repayment = repayment(LocalDate.of(2027, 1, 10), BigDecimal.valueOf(6240));
+        final LoanTransaction sweep = sweep(DUE_1, EMI);
+        final LoanTransaction refund = excessRefund(LocalDate.of(2027, 2, 10), BigDecimal.valueOf(3200));
+        final List<LoanTransaction> transactions = new ArrayList<>(List.of(repayment, sweep, refund));
+
+        final GeneralPlatformDomainRuleException exception = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> processor.reprocessLoanTransactions(DISBURSED, transactions, CURRENCY, installments, new HashSet<>()));
+
+        assertEquals("error.msg.loan.excess.refund.unfunded.on.replay", exception.getGlobalisationMessageCode());
+        assertTrue(exception.getDefaultUserMessage().contains("2027-02-10"), exception.getDefaultUserMessage());
+        assertTrue(exception.getDefaultUserMessage().contains("Undo that refund first"), exception.getDefaultUserMessage());
+    }
+
     @Test
     void bpiRepaymentCollectedAtDisbursementIsNotParked() {
         Mockito.when(loan.isBpiCollectedAtDisbursement()).thenReturn(true);
@@ -390,6 +492,32 @@ class ExcessPaymentParkingTransactionProcessorTest {
         assertEquals(sweep, transactions.get(0));
     }
 
+    @Test
+    void sameDateRefundOfParkedExcessSortsWithTheSweepAfterPaymentsAndBeforeACreditBalanceRefund() {
+        final LoanTransaction creditBalanceRefund = transaction(LoanTransactionType.CREDIT_BALANCE_REFUND, DUE_1, BigDecimal.TEN);
+        final LoanTransaction excessRefund = excessRefund(DUE_1, BigDecimal.TEN);
+        final LoanTransaction sweep = sweep(DUE_1, BigDecimal.TEN);
+        final LoanTransaction payment = repayment(DUE_1, BigDecimal.TEN);
+        final List<LoanTransaction> transactions = new ArrayList<>(List.of(creditBalanceRefund, excessRefund, sweep, payment));
+
+        transactions.sort(LoanTransactionComparator.INSTANCE);
+
+        // The payment first, so one a replay re-creates (new timestamps) still funds the refund it funded before.
+        assertEquals(payment, transactions.get(0));
+        assertTrue(transactions.subList(1, 3).containsAll(List.of(sweep, excessRefund)));
+        assertEquals(creditBalanceRefund, transactions.get(3));
+        // A refund and a sweep on one date give the same result in either order: neither sorts ahead on type alone.
+        assertEquals(0, LoanTransactionComparator.INSTANCE.compare(sweep, excessRefund));
+    }
+
+    @Test
+    void sameDateRefundWithoutAParkedPortionKeepsItsOrderWithPayments() {
+        final LoanTransaction refund = refund(DUE_1, BigDecimal.TEN);
+        final LoanTransaction payment = repayment(DUE_1, BigDecimal.TEN);
+
+        assertEquals(0, LoanTransactionComparator.INSTANCE.compare(refund, payment));
+    }
+
     private Money process(final AbstractLoanRepaymentScheduleTransactionProcessor processor, final LoanTransaction transaction,
             final List<LoanRepaymentScheduleInstallment> installments) {
         final MoneyHolder overpaymentHolder = new MoneyHolder(Money.zero(CURRENCY));
@@ -428,6 +556,21 @@ class ExcessPaymentParkingTransactionProcessorTest {
 
     private LoanTransaction sweep(final LocalDate date, final BigDecimal amount) {
         return transaction(LoanTransactionType.REPAYMENT_FROM_EXCESS_AMOUNT, date, amount);
+    }
+
+    /** A refund that un-pays the schedule: REFUND_FOR_ACTIVE_LOAN with no parked portion. */
+    private LoanTransaction refund(final LocalDate date, final BigDecimal amount) {
+        final LoanTransaction refund = LoanTransaction.refundForActiveLoan(office, Money.of(CURRENCY, amount), null, date,
+                ExternalId.empty());
+        refund.updateLoan(loan);
+        return refund;
+    }
+
+    /** A refund paid out of the parked excess: REFUND_FOR_ACTIVE_LOAN carrying its amount as the parked portion. */
+    private LoanTransaction excessRefund(final LocalDate date, final BigDecimal amount) {
+        final LoanTransaction refund = refund(date, amount);
+        refund.setExcessPayment(Money.of(CURRENCY, amount));
+        return refund;
     }
 
     private LoanTransaction transaction(final LoanTransactionType type, final LocalDate date, final BigDecimal amount) {

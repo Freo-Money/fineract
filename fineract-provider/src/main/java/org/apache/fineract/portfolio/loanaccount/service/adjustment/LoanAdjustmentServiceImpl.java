@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -239,6 +240,14 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
         // installment due window: the correction keeps the N frozen on the original (the window is re-tested against
         // the new date during processing)
         newTransactionDetail.setDueWindowDays(transactionToAdjust.getDueWindowDays());
+        // The reversal below drops an interest waiver's links to the installments it was applied to, so the earliest of
+        // their due dates is read first: on a parking loan the parked excess is settled from that date afterwards.
+        final LocalDate waivedInterestDueDate = transactionToAdjust.isWaiveInterest()
+                && loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()
+                        ? transactionToAdjust.getLoanTransactionToRepaymentScheduleMappings().stream()
+                                .map(mapping -> mapping.getLoanRepaymentScheduleInstallment().getDueDate()).min(LocalDate::compareTo)
+                                .orElse(null)
+                        : null;
         adjustExistingTransaction(loan, newTransactionDetail, transactionToAdjust, scheduleGeneratorDTO, reversalTxnExternalId);
 
         loanAccrualsProcessingService.reprocessExistingAccruals(loan, true);
@@ -295,6 +304,31 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
                 && loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()
                 && passesTheDateRulesOfANewRepayment(loan, newTransactionDetail.getTransactionDate())) {
             this.loanAccountDomainService.settleParkedExcessAfterRepayment(loan, newTransactionDetail, holidayDetailDTO);
+        }
+
+        // Undoing a waiver makes what it covered due again. On an installment already due it is settled from the parked
+        // excess on that due date, as after adding a charge. Left to the nightly job it would be dated on the run date,
+        // and the installment would count as paid late while the money was parked. A due date before the loan's latest
+        // transaction is the exception: no sweep can be dated before that transaction, so the nightly job pays it.
+        // The waiver is reversed by now, so isChargesWaiver() and isInterestWaiver() no longer hold.
+        if (transactionToAdjust.isWaiveCharge() && loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            final LocalDate chargeDueDate = transactionToAdjust.getLoanChargesPaid().stream()
+                    .map(chargePaidBy -> chargePaidBy.getLoanCharge().getEffectiveDueDate()).filter(Objects::nonNull)
+                    .min(LocalDate::compareTo).orElse(null);
+            this.loanAccountDomainService.settleParkedExcessForDueDatesFrom(loan, chargeDueDate, false);
+        }
+        if (waivedInterestDueDate != null) {
+            this.loanAccountDomainService.settleParkedExcessForDueDatesFrom(loan, waivedInterestDueDate, false);
+        }
+
+        // Undoing a refund of parked excess puts the money back as if it had never left. A due date that has passed
+        // since the refund was swept only for what the refund had left, or not at all. It is settled now, dated on that
+        // due date, and the penalties levied for it since are removed. The nightly job does that only for a due date
+        // that has no sweep at all, and would pay the rest dated on its run date. Where those penalties cannot be
+        // removed (an NPA loan, the penalty reconcile disabled) a past due date stays with the job. An installment
+        // that a later payment has paid in the meantime is not settled again: it stays paid late, with its penalties.
+        if (transactionToAdjust.isRefundFromParkedExcess()) {
+            this.loanAccountDomainService.settleParkedExcessDueDatesAfterRefundUndo(loan, transactionToAdjust.getTransactionDate());
         }
 
         this.loanAccountDomainService.setLoanDelinquencyTag(loan, DateUtils.getBusinessLocalDate());
@@ -371,17 +405,29 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
         // returned (the replay refuses it as an unfunded sweep). The sweep transactions must be reversed first.
         // A sweep's own parked portion (what it could not apply on a replay) is exempt: removing a sweep only ever
         // returns money to the pool, so it can never leave a later sweep unfunded.
-        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking() && !transactionForAdjustment.isRepaymentFromExcessAmount()) {
+        // A refund paid out of the parked excess is exempt for the same reason: its portion is money it took out of
+        // the pool, and undoing it puts that money back. The same money may also have been refunded rather than swept,
+        // so the remedy names both.
+        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking() && !transactionForAdjustment.isRepaymentFromExcessAmount()
+                && !transactionForAdjustment.isRefundFromParkedExcess()) {
             final MonetaryCurrency loanCurrency = loan.getCurrency();
             final Money parkedByTransaction = transactionForAdjustment.getExcessPayment(loanCurrency);
             if (parkedByTransaction.isGreaterThanZero()) {
                 final Money availableExcess = Money.of(loanCurrency, loan.getTotalExcessPaymentAmount());
                 if (parkedByTransaction.isGreaterThan(availableExcess)) {
                     throw new InvalidLoanTransactionTypeException("transaction", "parked.excess.already.consumed",
-                            "The parked excess of this transaction has already been applied to installments. Reverse the "
-                                    + "'Repayment From Excess Amount' transaction(s) first.");
+                            "The parked excess of this transaction has already been applied to installments or refunded. Reverse the "
+                                    + "later 'Repayment From Excess Amount' transaction(s) and refund(s) of parked excess first.");
                 }
             }
+        }
+        // Undoing a refund paid out of the parked excess returns the money to the pool, which only the nightly job
+        // moves on: it applies it on an active loan and reclassifies it to overpayment on a paid-off one. In any other
+        // status the money would stay parked on a loan the job never settles.
+        if (transactionForAdjustment.isRefundFromParkedExcess()
+                && !(loan.getStatus().isActive() || loan.isClosedObligationsMet() || loan.getStatus().isOverpaid())) {
+            throw new InvalidLoanTransactionTypeException("transaction", "excess.refund.undo.not.allowed.in.loan.status",
+                    "A refund of parked excess can only be undone while the loan is active, closed with obligations met or overpaid.");
         }
 
         loanChargeValidator.validateRepaymentTypeTransactionNotBeforeAChargeRefund(transactionForAdjustment.getLoan(),

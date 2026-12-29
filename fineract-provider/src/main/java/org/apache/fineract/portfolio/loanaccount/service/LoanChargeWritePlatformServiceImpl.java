@@ -199,6 +199,7 @@ public class LoanChargeWritePlatformServiceImpl implements LoanChargeWritePlatfo
     }
 
     static final String UNFUNDED_EXCESS_SWEEP_ON_REPLAY = "error.msg.loan.excess.sweep.unfunded.on.replay";
+    static final String UNFUNDED_EXCESS_REFUND_ON_REPLAY = "error.msg.loan.excess.refund.unfunded.on.replay";
 
     /**
      * On a parking loan, a back-dated charge can reopen an installment that a repayment's parked money now pays first,
@@ -207,6 +208,15 @@ public class LoanChargeWritePlatformServiceImpl implements LoanChargeWritePlatfo
      * unchanged.
      */
     static RuntimeException refusalForUnfundedExcessSweep(final GeneralPlatformDomainRuleException e) {
+        if (UNFUNDED_EXCESS_REFUND_ON_REPLAY.equals(e.getGlobalisationMessageCode())) {
+            // The same cause, met by a refund paid out of the parked excess instead of a sweep. There may be no sweep
+            // to reverse, so the remedy differs.
+            return new LoanChargeCannotBeAddedException("loanCharge", "excess.refund.would.be.unfunded",
+                    "This charge cannot be added: with it, a refund of parked excess would pay out more than was parked on its date,"
+                            + " because money parked earlier would pay the charge's installment first. Date the charge after that"
+                            + " refund, or undo the refund and then add the charge.",
+                    e);
+        }
         if (!UNFUNDED_EXCESS_SWEEP_ON_REPLAY.equals(e.getGlobalisationMessageCode())) {
             return e;
         }
@@ -449,6 +459,20 @@ public class LoanChargeWritePlatformServiceImpl implements LoanChargeWritePlatfo
         businessEventNotifierService.notifyPreBusinessEvent(new LoanWaiveChargeUndoBusinessEvent(loanCharge));
 
         undoWaivedCharge(changes, loan, loanTransaction, loanChargePaidBy);
+
+        // With excess payment parking, a charge that is due again changes how earlier payments split between
+        // installments and the parked excess. Replaying here keeps the loan consistent at once, and an undo that would
+        // leave a later sweep or refund of parked excess without funds is refused now rather than by whatever replays
+        // the loan next (the overdue penalty job, the next repayment, a foreclosure).
+        if (loan.getLoanProductRelatedDetail().isEnableExcessPaymentParking()) {
+            reprocessLoanTransactionsService.reprocessTransactions(loan);
+            // As after adding a charge: on an installment already due, the charge is settled from the parked excess on
+            // that due date. Left open, the installment would be overdue and penalized while the money is parked. A due
+            // date before the loan's latest transaction is the exception: no sweep can be dated before that
+            // transaction, so the nightly job pays the charge on its run date.
+            this.loanAccountDomainService.settleParkedExcessForDueDatesFrom(loan, loanCharge.getEffectiveDueDate(), false);
+            this.loanAccountDomainService.setLoanDelinquencyTag(loan, DateUtils.getBusinessLocalDate());
+        }
 
         businessEventNotifierService.notifyPostBusinessEvent(new LoanWaiveChargeUndoBusinessEvent(loanCharge));
         businessEventNotifierService.notifyPostBusinessEvent(new LoanBalanceChangedBusinessEvent(loan));

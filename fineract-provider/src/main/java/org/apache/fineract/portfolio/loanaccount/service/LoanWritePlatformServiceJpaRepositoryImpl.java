@@ -2724,7 +2724,14 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
         // available amount zero, so without this the operator is told the amount is invalid rather than the date.
         // LoanRefundService applies the same rule later as a backstop; this call is what makes it reachable.
         loanRefundValidator.validateTransactionDateNotInFuture(transactionDate);
-        checkIfLoanIsPaidInAdvance(loanId, transactionAmount, transactionDate);
+        // On a loan with excess payment parking the refund is paid out of the parked excess instead: money paid early
+        // is parked, not placed on future installments, so the paid-in-advance cap has nothing to measure. The limit
+        // of such a refund is checked by the domain service on the loan it loads.
+        final boolean refundFromParkedExcess = this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId).getLoanProductRelatedDetail()
+                .isEnableExcessPaymentParking();
+        if (!refundFromParkedExcess) {
+            checkIfLoanIsPaidInAdvance(loanId, transactionAmount, transactionDate);
+        }
 
         final Map<String, Object> changes = new LinkedHashMap<>();
         changes.put("transactionDate", command.stringValueOfParameterNamed("transactionDate"));
@@ -2738,12 +2745,17 @@ public class LoanWritePlatformServiceJpaRepositoryImpl implements LoanWritePlatf
             changes.put("note", noteText);
         }
 
-        final PaymentDetail paymentDetail = null;
+        // Saved when a payment type is sent (none otherwise), as for a credit balance refund: the refund then shows
+        // how the money went out, and its journal entry credits that payment type's fund source.
+        final PaymentDetail paymentDetail = this.paymentDetailWritePlatformService.createAndPersistPaymentDetail(command, changes);
 
         final CommandProcessingResultBuilder commandProcessingResultBuilder = new CommandProcessingResultBuilder();
 
-        LoanTransaction loanTransaction = this.loanAccountDomainService.makeRefundForActiveLoan(loanId, commandProcessingResultBuilder,
-                transactionDate, transactionAmount, paymentDetail, noteText, externalId);
+        final LoanTransaction loanTransaction = refundFromParkedExcess
+                ? this.loanAccountDomainService.makeRefundFromParkedExcess(loanId, commandProcessingResultBuilder, transactionDate,
+                        transactionAmount, paymentDetail, noteText, externalId)
+                : this.loanAccountDomainService.makeRefundForActiveLoan(loanId, commandProcessingResultBuilder, transactionDate,
+                        transactionAmount, paymentDetail, noteText, externalId);
 
         return commandProcessingResultBuilder //
                 .withCommandId(command.commandId()) //

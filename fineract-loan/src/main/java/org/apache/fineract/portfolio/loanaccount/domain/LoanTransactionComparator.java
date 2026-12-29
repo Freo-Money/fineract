@@ -75,7 +75,11 @@ public class LoanTransactionComparator implements Comparator<LoanTransaction> {
 
     private static int sameDateRank(final LoanTransaction transaction) {
         final LoanTransactionType type = transaction.getTypeOf();
-        if (type == LoanTransactionType.REPAYMENT_FROM_EXCESS_AMOUNT) {
+        // A refund paid out of the parked excess shares the sweep's rank: like a sweep it can only take money parked
+        // by repayments dated on or before it, and a repayment replaced by a replay must still sort ahead of it. A
+        // refund and a sweep on one date draw from the same parked amount and touch nothing else in common, so their
+        // order between themselves does not change the result.
+        if (type == LoanTransactionType.REPAYMENT_FROM_EXCESS_AMOUNT || transaction.isRefundFromParkedExcess()) {
             return 1;
         }
         // Only on parking loans (all transactions compared belong to the same loan, so the rank stays consistent);
