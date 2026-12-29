@@ -325,7 +325,8 @@ public class LoanAdjustmentServiceImpl implements LoanAdjustmentService {
         // since the refund was swept only for what the refund had left, or not at all. It is settled now, dated on that
         // due date, and the penalties levied for it since are removed. The nightly job does that only for a due date
         // that has no sweep at all, and would pay the rest dated on its run date. Where those penalties cannot be
-        // removed (an NPA loan, the penalty reconcile disabled) a past due date stays with the job.
+        // removed (an NPA loan, the penalty reconcile disabled) a past due date stays with the job. An installment
+        // that a later payment has paid in the meantime is not settled again: it stays paid late, with its penalties.
         if (transactionToAdjust.isRefundFromParkedExcess()) {
             this.loanAccountDomainService.settleParkedExcessDueDatesAfterRefundUndo(loan, transactionToAdjust.getTransactionDate());
         }

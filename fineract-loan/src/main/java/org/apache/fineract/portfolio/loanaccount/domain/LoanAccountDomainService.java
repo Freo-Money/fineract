@@ -164,6 +164,10 @@ public interface LoanAccountDomainService {
      * {@link #settleMissedParkedExcessDueDates}; such a due date is settled by the nightly job on its run date. And the
      * penalties are reconciled to a due date only when one dated after it is active, as the reconcile also reverses the
      * accruals dated after that due date.
+     * <p>
+     * A due date is settled only while an installment due on or before it is open. Where a later payment has paid the
+     * installment in the meantime, it stays paid on that payment's date and the penalties levied for its lateness stay:
+     * nothing is left for a sweep dated on the due date to pay.
      */
     void settleParkedExcessDueDatesAfterRefundUndo(Loan loan, LocalDate refundDate);
 }
